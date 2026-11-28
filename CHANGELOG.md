@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.1
+
+- The experiment isolation tests now remove their temporary fixtures. Asking the test double for its version no longer leaves `marker.txt` in the checkout.
+
 ## 0.11.0
 
 - Change alerts. After a setup change (a pin, a rules, skill, role or model-routing commit, or a mark), pi-evals compares each process check's pass rate in the sessions before and after it (`impactWindowDays` a side, as the changes view splits them). A check counts as dropped when both sides hold at least `alertMinSessions` (default 20) sessions it applies to, the after rate is 10+ percentage points lower, and a one-sided pooled two-proportion z-test gives z >= 3. Changes in one commit are one change point; nearby points for the same check fold into the strongest, so one drop warns once.
