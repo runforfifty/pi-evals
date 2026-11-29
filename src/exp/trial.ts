@@ -23,7 +23,7 @@ import { CappedFile, DEFAULT_LIMITS, DEFAULT_MIN_FREE, type DiskBudget, type Gra
 import { cidOf, confirmGone, containerPath, dockerAsync, proxyModelsJson, type TrialContainer, trialDockerArgs } from "./sandbox/container.ts";
 import { type ExecBroker, labelOf } from "./sandbox/exec-broker.ts";
 import { measureTree, sessionOverCaps, watchDisk } from "./sandbox/disk-watch.ts";
-import { diffInContainer, keepPlainFiles, PATCH_NAME, runGrader } from "./sandbox/grader.ts";
+import { diffInContainer, keepPlainFiles, PATCH_NAME, reclaimTree, runGrader, stopReason } from "./sandbox/grader.ts";
 import { dummyAuthJson, type ModelProxy } from "./sandbox/model-proxy.ts";
 import { type Arm, herdrAgentsEntry, type Suite, type Task } from "./task.ts";
 
@@ -171,8 +171,8 @@ export interface TrialSandbox {
 	/** The run's disk budget, shared by its trials, and the per-trial caps. */
 	budget?: DiskBudget;
 	limits?: Partial<GradeLimits>;
-	/** The run's watch on Docker's own storage: its reason stops a running trial (see watchDockerStorage). */
-	storage?: { reason(): string | undefined };
+	/** The run's stop signal (Docker storage low or unreadable): it stops the runner, diff and grader of a trial. */
+	stop?: AbortSignal;
 	/** `--storage-opt size=` for grading containers, where the storage driver takes it. */
 	storageSize?: string;
 	/** A trial is stopped, and the run stops, below this much free disk where the trial's mounts live (default 5 GiB). */
@@ -302,6 +302,15 @@ export function labEnv(piBin?: string): NodeJS.ProcessEnv {
 	return env;
 }
 
+/** findSession, or undefined when the dir cannot be listed (a trial-locked dir): never throws. */
+function findSessionSafe(dir: string): string | undefined {
+	try {
+		return findSession(dir);
+	} catch {
+		return undefined;
+	}
+}
+
 /** The trial's own session: a file at the top of the session dir (pi-herdr-agents keeps child artifacts below it). */
 export function findSession(dir: string): string | undefined {
 	if (!existsSync(dir)) return undefined;
@@ -422,7 +431,7 @@ function gradeChildren(trialDir: string, mainEntries: unknown[], forbidden: stri
 	return { children: children.map((c) => c.child), effs: children.map((c) => c.eff), quota, calls, ...(unreadable ? { unreadable } : {}) };
 }
 
-function runAgent(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, trialDir: string, timeoutMs: number, suffix = "", onTimeout?: () => void, capped?: { eventBytes: number; stderrBytes: number; budget?: DiskBudget }) {
+function runAgent(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, trialDir: string, timeoutMs: number, suffix = "", onTimeout?: () => void, capped?: { eventBytes: number; stderrBytes: number; budget?: DiskBudget; halt?: AbortSignal }) {
 	return new Promise<{ exit: number | null; signal: string | null; timedOut: boolean }>((resolve, reject) => {
 		const child = spawn(bin, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
 		if (capped) {
@@ -440,8 +449,9 @@ function runAgent(bin: string, args: string[], cwd: string, env: NodeJS.ProcessE
 			child.stderr.pipe(createWriteStream(join(trialDir, `stderr${suffix}.txt`)));
 		}
 		let timedOut = false;
-		const timer = setTimeout(() => {
-			timedOut = true;
+		let ended = false;
+		const stopNow = () => {
+			if (ended) return;
 			onTimeout?.();
 			try {
 				process.kill(-(child.pid as number), "SIGTERM");
@@ -451,10 +461,20 @@ function runAgent(bin: string, args: string[], cwd: string, env: NodeJS.ProcessE
 					process.kill(-(child.pid as number), "SIGKILL");
 				} catch {}
 			}, 10_000).unref();
+		};
+		const timer = setTimeout(() => {
+			timedOut = true;
+			stopNow();
 		}, timeoutMs);
+		// A halt (the run's stop, the disk watcher) stops the agent the way its deadline does.
+		const halt = capped?.halt;
+		if (halt?.aborted) queueMicrotask(stopNow);
+		else halt?.addEventListener("abort", stopNow, { once: true });
 		child.on("error", reject);
 		child.on("close", (exit, signal) => {
+			ended = true;
 			clearTimeout(timer);
+			halt?.removeEventListener("abort", stopNow);
 			resolve({ exit, signal, timedOut });
 		});
 	});
@@ -472,8 +492,28 @@ function runCheck(task: Task, workDir: string, env: NodeJS.ProcessEnv, trialDir:
 	return { exit: r.status, ms: Date.now() - started };
 }
 
-/** Grade a finished trial from its stored files; rerunnable after a grader fix. */
+/**
+ * Grade a finished trial from its stored files; rerunnable after a grader fix. One error boundary per trial: whatever
+ * its files make discovery, parsing or grading throw marks this trial invalid and never stops the run.
+ */
 export function gradeTrial(spec: { suite: Suite; task: Task; arm: string; n: number; trialDir: string; workDir?: string }): TrialRecord {
+	try {
+		return gradeTrialFiles(spec);
+	} catch (error) {
+		let wallMs = 0;
+		try {
+			wallMs = (JSON.parse(readFileSync(join(spec.trialDir, "outcome.json"), "utf8")) as TrialOutcomeRaw).wallMs ?? 0;
+		} catch {}
+		const why = `grading failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 300);
+		const record = { task: spec.task.id, kind: spec.task.kind, arm: spec.arm, n: spec.n, valid: false, invalid: why, outcome: false, dirty: false, process: {}, claimsDone: false, doneClaimVsOutcome: false, notices: 0, timedOut: false, quota: false, efficiency: efficiency([], wallMs), workDir: spec.workDir ?? "" } as TrialRecord;
+		try {
+			writeFileSync(join(spec.trialDir, "grade.json"), `${JSON.stringify(record, null, 2)}\n`);
+		} catch {}
+		return record;
+	}
+}
+
+function gradeTrialFiles(spec: { suite: Suite; task: Task; arm: string; n: number; trialDir: string; workDir?: string }): TrialRecord {
 	const { suite, task, arm, n, trialDir } = spec;
 	const raw = JSON.parse(readFileSync(join(trialDir, "outcome.json"), "utf8")) as TrialOutcomeRaw;
 	// A sandboxed trial wrote its session and agent dirs itself: they are measured (lstat) before any is read.
@@ -481,10 +521,18 @@ export function gradeTrial(spec: { suite: Suite; task: Task; arm: string; n: num
 	if (exportOver && raw.sandbox) raw.sandbox.error ??= exportOver;
 	// A sandbox error (a runner Docker never confirmed gone, a stopped trial whose session may end mid-line) means no
 	// session is parsed; any other read or parse error makes only this trial invalid.
-	const session = raw.sandbox?.stopped === false || raw.sandbox?.error ? undefined : findSession(join(trialDir, "session"));
+	let unreadable: string | undefined;
+	let session: string | undefined;
+	if (!(raw.sandbox?.stopped === false || raw.sandbox?.error)) {
+		try {
+			session = findSession(join(trialDir, "session"));
+		} catch (error) {
+			unreadable = `session unreadable: ${error instanceof Error ? error.message : String(error)}`.slice(0, 300);
+		}
+	}
 	const read = session ? tryReadSession(session) : { entries: [] as unknown[] };
 	const entries = read.entries;
-	let unreadable = read.error;
+	unreadable ??= read.error;
 	const g = gradeTranscript(entries, { kind: task.kind, forbidden: forbiddenFor(suite, task) });
 	const eff = efficiency(entries, raw.wallMs);
 	let outcome: boolean;
@@ -585,12 +633,17 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 		revoked ??= execToken ? Promise.resolve(sb.broker.unregister(execToken)) : Promise.resolve(undefined);
 		return revoked;
 	};
-	// The runner now running, so the disk watcher can stop it as the deadline does.
+	// The runner now running, so a halt (disk watcher, the run's stop) can stop it as the deadline does.
 	let current: { cidfile: string; name: string } | undefined;
 	const env = cleanEnv();
+	const halt = new AbortController();
 	const stopRunner = () => {
 		if (current) void dockerAsync(docker, ["rm", "-f", cidOf(current.cidfile) ?? current.name], { env, timeoutMs: 30_000 });
 	};
+	halt.signal.addEventListener("abort", () => {
+		void revokeAll();
+		stopRunner();
+	});
 	// No file system quota: the trial's writable mounts are measured every few seconds against its cap, the run's
 	// budget and the host's free-space floor; past any of them the trial is stopped on the spot and is invalid.
 	const disk = await watchDisk({
@@ -601,12 +654,11 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 		intervalMs: limits.diskPollMs,
 		minFreeBytes: sb.minFreeBytes ?? DEFAULT_MIN_FREE,
 		freePaths: [t.box, t.trialDir],
-		alsoOver: sb.storage ? () => sb.storage?.reason() : undefined,
-		onOver: () => {
-			void revokeAll();
-			stopRunner();
-		},
+		onOver: (why) => halt.abort(why),
 	});
+	// The run's stop reaches the running runner at once, as the deadline does.
+	const onStop = () => halt.abort(sb.stop?.reason);
+	sb.stop?.addEventListener("abort", onStop, { once: true });
 	try {
 		writeFileSync(join(t.agentDir, "auth.json"), dummyAuthJson(modelToken), { mode: 0o600 });
 		writeFileSync(join(t.agentDir, "models.json"), proxyModelsJson());
@@ -628,7 +680,7 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 				return await runAgent(docker, d.args, t.workDir, cleanEnv(d.env), t.trialDir, Math.max(0, deadline - Date.now()), suffix, () => {
 					void revokeAll();
 					void dockerAsync(docker, ["rm", "-f", cidOf(cidfile) ?? one], { env, timeoutMs: 30_000 });
-				}, { eventBytes: limits.eventBytes, stderrBytes: limits.stderrBytes, budget: sb.budget });
+				}, { eventBytes: limits.eventBytes, stderrBytes: limits.stderrBytes, budget: sb.budget, halt: halt.signal });
 			} finally {
 				// The CLI ending says nothing about the container: until Docker confirms it gone it may still write.
 				if (!(await confirmGone(cidOf(cidfile) ?? one, docker, env, sb.confirmMs))) stopped = false;
@@ -637,27 +689,34 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 		};
 		const args = piArgs(suite, task, arm, t.sessionDir, undefined, inside);
 		writeFileSync(join(t.trialDir, "command.json"), `${JSON.stringify({ bin: docker, args: trialDockerArgs(c, args).args, cwd: t.workDir, isolation: "container", pi: args }, null, 2)}\n`);
-		let r = await run(args, "");
+		// Each stage checks the run's stop before it starts: a stopped run starts no runner.
+		let r = stopReason(sb.stop) ? { exit: null, signal: null, timedOut: false } : await run(args, "");
 		let followedUp = false;
-		const first = findSession(t.sessionDir);
-		if (stopped && !disk.over() && suite.followUp && first && r.exit === 0 && !r.timedOut && deadline - Date.now() > 0) {
+		// The session dir is listed only when a follow-up would run, and only with the runner confirmed gone.
+		const wantFollowUp = stopped && !disk.over() && !stopReason(sb.stop) && Boolean(suite.followUp) && r.exit === 0 && !r.timedOut && deadline - Date.now() > 0;
+		const first = wantFollowUp ? findSessionSafe(t.sessionDir) : undefined;
+		if (wantFollowUp && first && suite.followUp) {
 			const more = piArgs(suite, task, arm, t.sessionDir, { session: first, prompt: suite.followUp }, inside);
 			r = await run(more, "-2");
 			followedUp = true;
 		}
 		// No exec container may outlive the agent: revoke and confirm before the host reads the tree.
 		const rv = await revokeAll();
-		// The containers are gone: one last measure catches a trial that wrote past its cap between two polls.
-		const fin = await disk.finish();
+		// The containers are gone: one last measure catches a trial that wrote past its cap between two polls. A runner
+		// Docker did not confirm gone may still write: its mounts are left alone for the later cleanup.
+		const fin = stopped ? await disk.finish() : (await disk.stop(), { over: undefined as string | undefined, growth: disk.growth() });
 		const error = !stopped
 			? "runner not confirmed stopped by Docker; the work tree was not read or graded"
-			: fin.over
+			: stopReason(sb.stop)
+				? (stopReason(sb.stop) as string)
+				: fin.over
 				? fin.over
 				: rv && !rv.confirmed
 				? `exec containers not confirmed gone: ${rv.leftovers.join(", ") || "docker ps failed"}`
 				: undefined;
 		return { r, followedUp, diskOver: fin.over, sandbox: { modelRequests: sb.proxy.requests(key), execRuns: sb.broker.runs(key), stopped, ...(error ? { error } : {}), ...(fin.over ? { disk: { growth: fin.growth } } : {}) } };
 	} finally {
+		sb.stop?.removeEventListener("abort", onStop);
 		await disk.stop();
 		await revokeAll();
 	}
@@ -739,15 +798,22 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 	let dirty = false;
 	const gradeIn = join(box, "grade-in");
 	if (spec.sandbox) {
-		// The runner is gone, so its session and agent dirs hold still: nothing in them may point the host elsewhere.
+		// The runner is gone, so its session and agent dirs hold still: the owner gets its access back (a trial can
+		// chmod 000 its mounts), and nothing in them may point the host elsewhere.
 		if (sandboxRaw?.stopped) {
-			keepPlainFiles(sessionDir);
-			keepPlainFiles(agentDir);
+			try {
+				for (const d of [sessionDir, agentDir, workDir]) reclaimTree(d);
+				keepPlainFiles(sessionDir);
+				keepPlainFiles(agentDir);
+			} catch (error) {
+				sandboxRaw.error ??= `trial dirs unreadable: ${error instanceof Error ? error.message : String(error)}`.slice(0, 300);
+			}
 		}
 		// The tree is read only when the runner and every exec container are confirmed gone and nothing else is wrong.
+		if (sandboxRaw && !sandboxRaw.error && stopReason(spec.sandbox.stop)) sandboxRaw.error = stopReason(spec.sandbox.stop);
 		if (sandboxRaw?.stopped && !sandboxRaw.error) {
 			restoreGitMeta(workDir, fixture);
-			const d = await diffInContainer({ image: spec.sandbox.image, user: `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`, workDir, outDir: join(box, "diff-out"), fixtureHead, docker: spec.sandbox.docker, env: cleanEnv(), maxPatchBytes: spec.sandbox.limits?.patchBytes, budget: spec.sandbox.budget, confirmMs: spec.sandbox.confirmMs });
+			const d = await diffInContainer({ image: spec.sandbox.image, user: `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`, workDir, outDir: join(box, "diff-out"), fixtureHead, docker: spec.sandbox.docker, env: cleanEnv(), maxPatchBytes: spec.sandbox.limits?.patchBytes, budget: spec.sandbox.budget, confirmMs: spec.sandbox.confirmMs, signal: spec.sandbox.stop });
 			if ("error" in d) sandboxRaw.error = d.error;
 			else {
 				dirty = d.dirty;
@@ -766,7 +832,7 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 	const tail = (file: string) => (existsSync(file) ? readFileSync(file, "utf8").slice(-20_000) : "");
 	const suffix = followedUp && !suite.dispatch ? "-2" : "";
 	// RPC mode exits 0 after a provider refusal, so a dispatch trial also reads the refusal from the sessions.
-	const mainSession = suite.dispatch ? findSession(sessionDir) : undefined;
+	const mainSession = suite.dispatch ? findSessionSafe(sessionDir) : undefined;
 	const quota = suite.dispatch
 		? (mainSession ? quotaInSession(tryReadSession(mainSession).entries) : false) || childSessions(trialDir).some((f) => quotaInSession(tryReadSession(f).entries)) || (r.exit !== 0 && QUOTA.test(tail(join(trialDir, "stderr.txt"))))
 		: r.exit !== 0 && QUOTA.test(tail(join(trialDir, `stderr${suffix}.txt`)) + tail(join(trialDir, `events${suffix}.jsonl`)));
@@ -774,8 +840,9 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 	if (task.kind !== "should_not" && spec.sandbox) {
 		// The check grades the patch alone, in a fresh network-less container of the task's image.
 		const exec = task.exec as NonNullable<Task["exec"]>;
+		if (sandboxRaw && !sandboxRaw.error && stopReason(spec.sandbox.stop)) sandboxRaw.error = stopReason(spec.sandbox.stop);
 		if (sandboxRaw && !sandboxRaw.error) {
-			const c = await runGrader({ image: exec.image, platform: exec.platform, workdir: exec.workdir, checkDir: join(task.dir, "check"), script: exec.check as string, patchDir: gradeIn, artifactDir: join(trialDir, "artifacts"), log: join(trialDir, "check.log"), timeoutS: task.check_timeout_s ?? 300, docker: spec.sandbox.docker, env: cleanEnv(), storageSize: spec.sandbox.storageSize, limits: spec.sandbox.limits, budget: spec.sandbox.budget, confirmMs: spec.sandbox.confirmMs });
+			const c = await runGrader({ image: exec.image, platform: exec.platform, workdir: exec.workdir, checkDir: join(task.dir, "check"), script: exec.check as string, patchDir: gradeIn, artifactDir: join(trialDir, "artifacts"), log: join(trialDir, "check.log"), timeoutS: task.check_timeout_s ?? 300, docker: spec.sandbox.docker, env: cleanEnv(), storageSize: spec.sandbox.storageSize, signal: spec.sandbox.stop, limits: spec.sandbox.limits, budget: spec.sandbox.budget, confirmMs: spec.sandbox.confirmMs });
 			raw.checkExit = c.exit;
 			raw.checkMs = c.ms;
 			if (c.refused) sandboxRaw.error = `grader refused: ${c.refused}`;
@@ -793,7 +860,14 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 	writeFileSync(join(trialDir, "outcome.json"), `${JSON.stringify(raw, null, 2)}\n`);
 	writeFileSync(join(trialDir, "timing.json"), `${JSON.stringify({ startedAt: raw.startedAt, endedAt: raw.endedAt, wallMs: raw.wallMs, checkMs: raw.checkMs }, null, 2)}\n`);
 	const record = gradeTrial({ suite, task, arm, n, trialDir, workDir });
-	rmSync(box, { recursive: true, force: true });
-	rmSync(join(agentDir, "auth.json"), { force: true });
+	// A runner Docker did not confirm gone may still write its mounts: its box is left for the later cleanup.
+	if (!spec.sandbox || sandboxRaw?.stopped) {
+		try {
+			rmSync(box, { recursive: true, force: true });
+		} catch {}
+	}
+	try {
+		rmSync(join(agentDir, "auth.json"), { force: true });
+	} catch {}
 	return record;
 }

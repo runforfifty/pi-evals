@@ -14,7 +14,7 @@
  * the image's work dir, so `git apply` and the tests need none back.
  */
 import { spawn } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { GIT_HARDEN } from "../fixture.ts";
 import { CappedFile, DEFAULT_LIMITS, type DiskBudget, type GradeLimits } from "./budget.ts";
@@ -67,6 +67,44 @@ export function graderCreateArgs(g: GraderSpec, name: string): string[] {
 	];
 }
 
+/**
+ * Give the owner back read, write and search on every dir and file under `dir`. A trial runs as the host's uid and can
+ * chmod its own mounts (000) to make the host's listing throw. lstat only: a link is never followed or changed. Call
+ * it only once the runner is confirmed gone.
+ */
+export function reclaimTree(dir: string) {
+	const stack = [dir];
+	while (stack.length) {
+		const d = stack.pop() as string;
+		let st;
+		try {
+			st = lstatSync(d);
+		} catch {
+			continue;
+		}
+		if (!st.isDirectory()) continue;
+		try {
+			if ((st.mode & 0o700) !== 0o700) chmodSync(d, (st.mode & 0o7777) | 0o700);
+		} catch {}
+		let list;
+		try {
+			list = readdirSync(d, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const e of list) {
+			const p = join(d, e.name);
+			if (e.isDirectory()) stack.push(p);
+			else if (e.isFile()) {
+				try {
+					const f = lstatSync(p);
+					if ((f.mode & 0o600) !== 0o600) chmodSync(p, (f.mode & 0o7777) | 0o600);
+				} catch {}
+			}
+		}
+	}
+}
+
 /** Remove everything under `dir` that is not a regular file or a directory (symlinks, sockets, fifos). */
 export function keepPlainFiles(dir: string) {
 	if (!existsSync(dir)) return;
@@ -94,8 +132,11 @@ export interface GradeResult {
 }
 
 /** Run the check (or another script of check/) in a fresh, network-less container of the task's image. */
+/** Why the run's stop signal stopped a stage, or undefined. */
+export const stopReason = (signal?: AbortSignal) => (signal?.aborted ? `run stopped: ${String(signal.reason)}` : undefined);
+
 export async function runGrader(
-	g: GraderSpec & { artifactDir: string; log: string; timeoutS: number; docker?: string; env?: NodeJS.ProcessEnv; limits?: Partial<GradeLimits>; budget?: DiskBudget; confirmMs?: number },
+	g: GraderSpec & { artifactDir: string; log: string; timeoutS: number; docker?: string; env?: NodeJS.ProcessEnv; limits?: Partial<GradeLimits>; budget?: DiskBudget; confirmMs?: number; signal?: AbortSignal },
 ): Promise<GradeResult> {
 	const docker = g.docker ?? "docker";
 	const limits = { ...DEFAULT_LIMITS, ...g.limits };
@@ -105,6 +146,13 @@ export async function runGrader(
 	const result: GradeResult = { exit: null, ms: 0 };
 	let ref = name;
 	try {
+		// The run stopped (Docker storage low): no grading container is created.
+		const before = stopReason(g.signal);
+		if (before) {
+			log.write(`[pi-evals: ${before}]\n`);
+			result.refused = before;
+			return result;
+		}
 		const c = await dockerAsync(docker, graderCreateArgs(g, name), { env: g.env, timeoutMs: 300_000 });
 		if (c.status !== 0) {
 			log.write(`docker create failed: ${c.stderr}\n`);
@@ -116,6 +164,12 @@ export async function runGrader(
 		if (net !== "none") {
 			log.write(`refused: the grader container's network is ${net || "unknown"}, not none\n`);
 			result.refused = `network ${net || "unknown"}`;
+			return result;
+		}
+		const late = stopReason(g.signal);
+		if (late) {
+			log.write(`[pi-evals: ${late}]\n`);
+			result.refused = late;
 			return result;
 		}
 		// The layer poller and grading share this end: once the check is over, an inspect in flight is killed and
@@ -165,6 +219,16 @@ export async function runGrader(
 							});
 						}, limits.layerPollMs)
 					: undefined;
+			// The run's stop: the check is stopped as at its timeout, and refused.
+			const onStop = () => {
+				if (ended || result.refused) return;
+				result.refused = stopReason(g.signal);
+				log.write(`\n[pi-evals: ${result.refused}; stopped]\n`);
+				void dockerAsync(docker, ["kill", ref], { env: g.env, timeoutMs: 30_000 });
+				killCli();
+			};
+			g.signal?.addEventListener("abort", onStop, { once: true });
+			child.on("close", () => g.signal?.removeEventListener("abort", onStop));
 			// `start -a` forwards signals and may not return on SIGTERM: stop the container by id, and kill the CLI.
 			const timer = setTimeout(() => {
 				timedOut = true;
@@ -263,16 +327,24 @@ export function diffDockerArgs(d: DiffSpec): string[] {
 }
 
 /** The trial's patch and whether it changed anything, from a container; the patch lands in `outDir/diff.patch`. */
-export async function diffInContainer(d: Omit<DiffSpec, "name"> & { docker?: string; env?: NodeJS.ProcessEnv; timeoutS?: number; budget?: DiskBudget; confirmMs?: number }): Promise<{ patch: string; dirty: boolean } | { error: string }> {
+export async function diffInContainer(d: Omit<DiffSpec, "name"> & { docker?: string; env?: NodeJS.ProcessEnv; timeoutS?: number; budget?: DiskBudget; confirmMs?: number; signal?: AbortSignal }): Promise<{ patch: string; dirty: boolean } | { error: string }> {
 	const docker = d.docker ?? "docker";
+	const before = stopReason(d.signal);
+	if (before) return { error: before };
 	const name = uniq("diff");
 	const max = d.maxPatchBytes ?? DEFAULT_LIMITS.patchBytes;
 	mkdirSync(d.outDir, { recursive: true });
 	let out: { patch: string; dirty: boolean } | { error: string };
-	const r = await dockerAsync(docker, diffDockerArgs({ ...d, name, maxPatchBytes: max }), { env: d.env, timeoutMs: (d.timeoutS ?? 600) * 1000 });
+	// The run's stop removes the diff container by name; the CLI is killed with it.
+	const onStop = () => void dockerAsync(docker, ["rm", "-f", name], { env: d.env, timeoutMs: 30_000 });
+	d.signal?.addEventListener("abort", onStop, { once: true });
+	const r = await dockerAsync(docker, diffDockerArgs({ ...d, name, maxPatchBytes: max }), { env: d.env, timeoutMs: (d.timeoutS ?? 600) * 1000, signal: d.signal });
+	d.signal?.removeEventListener("abort", onStop);
 	const patch = join(d.outDir, PATCH_NAME);
 	const state = join(d.outDir, "state.json");
-	if (r.status !== 0) out = { error: `diff container ${r.timedOut ? "timed out" : `exit ${r.status}`}: ${r.stderr.trim().slice(-400)}` };
+	const during = stopReason(d.signal);
+	if (during) out = { error: during };
+	else if (r.status !== 0) out = { error: `diff container ${r.timedOut ? "timed out" : `exit ${r.status}`}: ${r.stderr.trim().slice(-400)}` };
 	else if (![patch, state].every((f) => existsSync(f) && lstatSync(f).isFile())) out = { error: "diff container left no regular patch" };
 	else if (statSync(patch).size > max) out = { error: `patch over the cap (${max} bytes)` };
 	else if (d.budget && d.budget.take(statSync(patch).size) < statSync(patch).size) out = { error: "run disk budget exhausted" };

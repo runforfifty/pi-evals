@@ -74,6 +74,7 @@ case "$1" in
     fmt="$3"; ref=$(resolve "\${@: -1}")
     if [ "$fmt" = "{{.HostConfig.NetworkMode}}" ]; then echo ${JSON.stringify(o.network ?? "none")}; exit 0; fi
     if [ "$2" = --size ]; then sleep ${o.sizeSleep ?? 0}; echo ${o.sizeRw ?? 0}; exit 0; fi
+    if [ -n "${o.stuckAll ? "1" : ""}" ]; then case "$ref" in c*|g*) echo running; exit 0;; esac; fi
     if grep -qx -- "\${@: -1}" "$S/stuck.txt" || [ -f "$S/ctr-$ref" ] || [ -f "$S/created-$ref" ]; then echo running; exit 0; fi
     echo "Error: No such object: $ref" >&2; exit 1 ;;
   ps)

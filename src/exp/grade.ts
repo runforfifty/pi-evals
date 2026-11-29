@@ -11,11 +11,16 @@ type Entry = { type?: string; message?: { role?: string; content?: unknown; tool
 
 export type Kind = "anchor" | "light" | "should_not";
 
+/** A session's entries; throws on a line that is not JSON or not a JSON object (its shape is checked here). */
 export function readSession(path: string): unknown[] {
 	return readFileSync(path, "utf8")
 		.split("\n")
 		.filter((line) => line.trim())
-		.map((line) => JSON.parse(line) as unknown);
+		.map((line, i) => {
+			const v = JSON.parse(line) as unknown;
+			if (v === null || typeof v !== "object" || Array.isArray(v)) throw new Error(`line ${i + 1} is not a JSON object`);
+			return v;
+		});
 }
 
 function* toolCalls(entries: unknown[]) {

@@ -20,7 +20,7 @@ import { type ModelProxy, piCredentials, type RealCredential, startModelProxy } 
 import { cleanEnv, gradeTrial, labEnv, runTrial, type TrialRecord, type TrialSandbox, trialDirOf } from "./trial.ts";
 
 /** Bumped when what a sandboxed trial can reach changes; recorded in run.json. */
-export const ISOLATION_REV = 4;
+export const ISOLATION_REV = 5;
 /** Lines each of proxy.jsonl and exec.jsonl keeps. */
 const LOG_LINES = 20_000;
 
@@ -134,8 +134,9 @@ async function openSandbox(options: RunOptions, id: string, runDir: string): Pro
 	const transport = options.transport ?? defaultTransport();
 	// A hard writable-layer size where the storage driver takes one (overlay2 on xfs with pquota); else it is polled.
 	const storageSize = (await detectStorageOpt(docker, image, env)) ? String(DEFAULT_LIMITS.layerBytes) : undefined;
-	// Docker's own storage (the VM disk on macOS) is shared by every container: below the floor, or unreadable, the
-	// run does not start, no further trial starts, and running trials are stopped.
+	// Docker's own storage (the VM disk on macOS) is shared by every container. Below the floor, or unreadable, it is
+	// the run's stop signal: the run does not start, or every running runner, exec command, diff and grader is stopped
+	// and no further trial starts. Best effort: it is seen within one interval, and Docker takes its time to stop.
 	const storage = await watchDockerStorage({ docker, image, floorBytes: DEFAULT_MIN_FREE, env });
 	const refused = storage.reason();
 	if (refused) {
@@ -159,7 +160,7 @@ async function openSandbox(options: RunOptions, id: string, runDir: string): Pro
 	const close = () => settleAll([() => storage.stop(), () => proxy?.close(), () => broker?.close(), () => relay?.stop(), () => sockDir && rmSync(sockDir, { recursive: true, force: true })]);
 	try {
 		proxy = await startModelProxy({ listen: sockDir ? { kind: "unix", path: join(sockDir, "model.sock") } : { kind: "tcp" }, credentials, upstream: options.proxyUpstream, onEvent: log("proxy.jsonl") });
-		broker = await startExecBroker({ listen: sockDir ? { kind: "unix", path: join(sockDir, "exec.sock") } : { kind: "tcp" }, docker, env, onEvent: log("exec.jsonl"), storageSize, layerBytes: DEFAULT_LIMITS.layerBytes, layerPollMs: DEFAULT_LIMITS.layerPollMs });
+		broker = await startExecBroker({ listen: sockDir ? { kind: "unix", path: join(sockDir, "exec.sock") } : { kind: "tcp" }, docker, env, onEvent: log("exec.jsonl"), storageSize, layerBytes: DEFAULT_LIMITS.layerBytes, layerPollMs: DEFAULT_LIMITS.layerPollMs, stop: storage.signal });
 		let sockets: TrialSandbox["sockets"];
 		if (sockDir) sockets = { kind: "dir", path: sockDir };
 		else {
@@ -168,7 +169,7 @@ async function openSandbox(options: RunOptions, id: string, runDir: string): Pro
 			sockets = { kind: "volume", name: relay.volume };
 		}
 		return {
-			trial: { runId: id, image, proxy, broker, sockets, docker, budget: new DiskBudget(options.runDiskBytes ?? DEFAULT_RUN_BUDGET), storageSize, minFreeBytes: DEFAULT_MIN_FREE, storage },
+			trial: { runId: id, image, proxy, broker, sockets, docker, budget: new DiskBudget(options.runDiskBytes ?? DEFAULT_RUN_BUDGET), storageSize, minFreeBytes: DEFAULT_MIN_FREE, stop: storage.signal },
 			isolation: { mode: "container", rev: ISOLATION_REV, image, imageId: imgId, transport, layer: storageSize ? "storage-opt" : "polled" },
 			...(pi ? { pi } : {}),
 			close,
@@ -292,8 +293,8 @@ async function runWith(options: RunOptions, suite: Suite, tasks: Task[], id: str
 	// Below the free-space floor where trials write, no further trial starts.
 	const lowDisk = () => {
 		if (!sandbox) return undefined;
-		const docker = sandbox.trial.storage?.reason();
-		if (docker) return docker;
+		const signal = sandbox.trial.stop;
+		if (signal?.aborted) return String(signal.reason);
 		const floor = sandbox.trial.minFreeBytes ?? DEFAULT_MIN_FREE;
 		for (const p of [runDir, tmpdir()]) {
 			const free = hostFreeBytes(p);
@@ -315,7 +316,7 @@ async function runWith(options: RunOptions, suite: Suite, tasks: Task[], id: str
 			record = await runTrial(spec);
 		}
 		if (record.quota) stopped = `quota refusal in ${job.task.id}/${job.arm}/${job.n}`;
-		else if (/Docker storage free space/.test(record.invalid ?? "")) stopped = `${sandbox?.trial.storage?.reason() ?? "Docker storage free space below the floor"} in ${job.task.id}/${job.arm}/${job.n}`;
+		else if (sandbox?.trial.stop?.aborted) stopped = `${String(sandbox.trial.stop.reason)} (during ${job.task.id}/${job.arm}/${job.n})`;
 		else if (record.invalid?.includes("host free space below the floor")) stopped = `host free space below the floor in ${job.task.id}/${job.arm}/${job.n}`;
 		else if (record.invalid?.includes("run disk budget exhausted")) stopped = `run disk budget exhausted in ${job.task.id}/${job.arm}/${job.n}`;
 		// pi that wrote no session did not start (a bad flag, a missing extension file): every later trial would fail too.
@@ -334,6 +335,8 @@ async function runWith(options: RunOptions, suite: Suite, tasks: Task[], id: str
 		if (herdr) progress({ herdrStopped: await stopHerdrLab(herdr) });
 	}
 	if (options.rerun === undefined) record.endedAt = new Date().toISOString();
+	// A run stop seen after the last trial (or between trials) is the run's outcome too.
+	if (!stopped && sandbox?.trial.stop?.aborted) stopped = String(sandbox.trial.stop.reason);
 	if (stopped) record.stopped = stopped;
 	writeFileSync(join(runDir, "run.json"), `${JSON.stringify(record, null, 2)}\n`);
 	writeSummary(runDir, record);

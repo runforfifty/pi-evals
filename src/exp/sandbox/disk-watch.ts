@@ -148,23 +148,24 @@ export async function watchDisk(o: {
 
 /**
  * The run's watch on Docker's own storage (the OrbStack or Docker Desktop VM disk, or the data root), read with df in
- * a tiny network-less container. Below the floor, or when it cannot be read, `reason()` says so: no trial starts, and
- * every running trial's disk watcher stops its trial.
+ * a tiny network-less container. Below the floor, or when it cannot be read, it aborts `signal` (its reason says why)
+ * and stays stopped: the run's stop signal, which the runner, the exec broker, the diff and the grader all hear.
+ * Best effort: a stop takes up to one interval to be seen, and stopping containers takes Docker's time.
  */
-export async function watchDockerStorage(o: { docker: string; image: string; floorBytes: number; intervalMs?: number; env?: NodeJS.ProcessEnv }): Promise<{ reason(): string | undefined; stop(): Promise<void> }> {
-	let reason: string | undefined;
+export async function watchDockerStorage(o: { docker: string; image: string; floorBytes: number; intervalMs?: number; env?: NodeJS.ProcessEnv }): Promise<{ reason(): string | undefined; signal: AbortSignal; stop(): Promise<void> }> {
+	const stopper = new AbortController();
 	const read = async () => {
+		if (stopper.signal.aborted) return;
 		const free = await dockerFreeBytes(o.docker, o.image, o.env);
-		if (free === undefined) reason = "Docker storage free space could not be read";
-		else if (free < o.floorBytes) reason = `Docker storage free space below the floor (${free} bytes free, floor ${o.floorBytes})`;
-		else reason = undefined;
+		if (free === undefined) stopper.abort("Docker storage free space could not be read");
+		else if (free < o.floorBytes) stopper.abort(`Docker storage free space below the floor (${free} bytes free, floor ${o.floorBytes})`);
 	};
 	await read();
 	let stopped = false;
 	let wake: (() => void) | undefined;
 	let timer: NodeJS.Timeout | undefined;
 	const loop = (async () => {
-		while (!stopped) {
+		while (!stopped && !stopper.signal.aborted) {
 			await new Promise<void>((r) => {
 				wake = r;
 				timer = setTimeout(r, o.intervalMs ?? 15_000);
@@ -174,7 +175,8 @@ export async function watchDockerStorage(o: { docker: string; image: string; flo
 		}
 	})();
 	return {
-		reason: () => reason,
+		reason: () => (stopper.signal.aborted ? String(stopper.signal.reason) : undefined),
+		signal: stopper.signal,
 		async stop() {
 			stopped = true;
 			clearTimeout(timer);

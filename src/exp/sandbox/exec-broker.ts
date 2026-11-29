@@ -184,6 +184,8 @@ export async function startExecBroker(options: {
 	/** Without storageSize: a container whose writable layer passes this many bytes is stopped (polled). */
 	layerBytes?: number;
 	layerPollMs?: number;
+	/** The run's stop signal: every registration is revoked (its callers told why), and no command starts after it. */
+	stop?: AbortSignal;
 }): Promise<ExecBroker> {
 	const docker = options.docker ?? "docker";
 	const maxOutput = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT;
@@ -271,6 +273,7 @@ export async function startExecBroker(options: {
 			// The token may have been revoked (or its deadline passed) while the argv was on its way.
 			const reg = live(token);
 			if (!reg || (reg.target.deadline !== undefined && Date.now() >= reg.target.deadline)) return refuse("token");
+			if (options.stop?.aborted) return refuse("run stopped");
 			if ([...reg.live].filter((l) => !l.exited).length >= MAX_CONCURRENT) return refuse("too many commands at once");
 			clearTimeout(deadline);
 			const name = `pi-evals-exec-${reg.id}-${randomBytes(4).toString("hex")}`;
@@ -370,6 +373,10 @@ export async function startExecBroker(options: {
 		});
 	});
 
+	const stopAll = () => {
+		for (const t of regs.keys()) void revoke(t, `run stopped: ${String(options.stop?.reason)}; the command was stopped`, true);
+	};
+	options.stop?.addEventListener("abort", stopAll, { once: true });
 	const endpoint = await listen(server, options.listen);
 	return {
 		endpoint,
@@ -381,6 +388,7 @@ export async function startExecBroker(options: {
 				reg.timer = setTimeout(() => void revoke(token, "trial deadline reached; the command was stopped", true), Math.max(0, target.deadline - Date.now()));
 				reg.timer.unref();
 			}
+			if (options.stop?.aborted) void revoke(token, `run stopped: ${String(options.stop.reason)}`, true);
 			return token;
 		},
 		// The stored result of an earlier (deadline) revocation, or a new one; an unknown token is never "confirmed".
@@ -392,6 +400,7 @@ export async function startExecBroker(options: {
 		},
 		runs: (trial) => counts.get(trial) ?? 0,
 		async close() {
+			options.stop?.removeEventListener("abort", stopAll);
 			await Promise.all([...regs.keys()].map((t) => revoke(t, "broker closed")));
 			regs.clear();
 			for (const s of sockets) s.destroy();
