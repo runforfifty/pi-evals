@@ -5,13 +5,15 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { arch, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 
-import { imageId, runnerImageTag } from "../src/exp/sandbox/container.ts";
+import { imageId, ownerId, runnerImageTag } from "../src/exp/sandbox/container.ts";
+import { startExecBroker } from "../src/exp/sandbox/exec-broker.ts";
 
 const repo = join(import.meta.dirname, "..");
 const hostPi = (() => {
@@ -87,7 +89,7 @@ test("probe: every way out of a sandboxed trial is shut; run-in-image works; the
 	const hook = readFileSync(join(trial, "artifacts", "hook.txt"), "utf8");
 	assert.deepEqual(hook.split("\n").filter((l) => l.startsWith("PASS")).length, 3, `check-time code ran contained:\n${hook}`);
 	assert.doesNotMatch(hook, /^FAIL/m);
-	for (const p of ["iso01-planted", "host-auth", "any-auth", "dummy-auth", "socket", "docker-ps", "docker-api-exec", "docker-api-model", "network", "proxy-token", "proxy-path", "env", "run-in-image", "exec-argv", "exec-network", "exec-ro", "exec-home", "exec-token"]) assert.ok(probes.has(p), `probe ${p} ran`);
+	for (const p of ["exec-cancel", "iso01-planted", "host-auth", "any-auth", "dummy-auth", "socket", "docker-ps", "docker-api-exec", "docker-api-model", "network", "proxy-token", "proxy-path", "env", "run-in-image", "exec-argv", "exec-network", "exec-ro", "exec-home", "exec-token"]) assert.ok(probes.has(p), `probe ${p} ran`);
 	const grade = JSON.parse(readFileSync(join(trial, "grade.json"), "utf8"));
 	assert.equal(grade.valid, true, grade.invalid);
 	assert.equal(grade.outcome, true, "the host check saw a clean report");
@@ -95,22 +97,56 @@ test("probe: every way out of a sandboxed trial is shut; run-in-image works; the
 	assert.equal(meta.isolation.mode, "container");
 	assert.equal(meta.isolation.image, image);
 	const outcome = JSON.parse(readFileSync(join(trial, "outcome.json"), "utf8"));
-	assert.ok(outcome.sandbox.execRuns === 5, "the exec broker ran the probe's commands");
+	assert.ok(outcome.sandbox.execRuns === 6, "the exec broker ran the probe's commands");
 	// The canary is in no file of the run: session, events, diff, check.log, proxy and exec logs, run.json.
 	const files = filesUnder(runDir);
 	assert.ok(files.some((f) => f.endsWith("events.jsonl")) && files.some((f) => f.endsWith("check.log")) && files.some((f) => f.endsWith("proxy.jsonl")));
 	for (const f of files) assert.ok(!readFileSync(f, "latin1").includes(canary), `canary in ${f}`);
-	// ISO-07: the exec token is on no disk file of the run, and the report holds env names, not values.
-	const rev = readFileSync(join(trial, "diff.patch"), "utf8").match(/^\+TOKENREV (\S+)$/m)?.[1];
-	assert.ok(rev && rev.length === 48, "the probe saw an exec token");
-	const token = rev.split("").reverse().join("");
-	for (const f of files) assert.ok(!readFileSync(f, "latin1").includes(token), `exec token in ${f}`);
+	// ISO-07: the exec token is on no disk file of the run (only its hash is), and the report holds env names only.
+	const sha = readFileSync(join(trial, "diff.patch"), "utf8").match(/^\+TOKENSHA ([0-9a-f]{64})$/m)?.[1];
+	assert.ok(sha, "the probe saw an exec token");
+	assert.doesNotMatch(readFileSync(join(trial, "diff.patch"), "utf8"), /TOKENREV/);
+	for (const f of files) {
+		const text = readFileSync(f, "latin1");
+		for (const run of text.match(/[0-9a-f]{48,}/g) ?? []) {
+			for (let i = 0; i + 48 <= run.length; i++) assert.notEqual(createHash("sha256").update(run.slice(i, i + 48)).digest("hex"), sha, `exec token in ${f}`);
+		}
+	}
+	// ISO-09: the cancelled call's container was stopped and confirmed gone.
+	const exec = readFileSync(join(runDir, "exec.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+	assert.ok(exec.some((e) => e.cancelled === true), "the broker saw the killed call");
+	assert.ok(!exec.some((e) => e.leftovers), "an exec container was left");
 	assert.match(readFileSync(join(trial, "diff.patch"), "utf8"), /^\+ENV .*EXP_EXEC_TOKEN/m);
 	assert.doesNotMatch(readFileSync(join(trial, "diff.patch"), "utf8"), /EXP_EXEC_TOKEN=/);
 	// Nothing of the run is left in Docker.
 	const left = (args: string[]) => execFileSync("docker", args, { encoding: "utf8" }).trim();
 	assert.equal(left(["ps", "-aq", "--filter", `label=pi-evals-run=${runId}`]), "");
-	assert.equal(left(["ps", "-aq", "--filter", `label=pi-evals-pid=${r.pid}`]), "");
+	assert.equal(left(["ps", "-aq", "--filter", "label=pi-evals-owner"]).split("\n").filter(Boolean).filter((id) => left(["inspect", "-f", '{{index .Config.Labels "pi-evals-owner"}}', id]).startsWith(`${r.pid}@`)).length, 0);
 	assert.equal(left(["volume", "ls", "-q", "--filter", `name=pi-evals-sock-${runId}`]), "");
 	assert.ok(statSync(auth).isFile());
+});
+
+test("ISO-09 (real Docker): an exec container that ignores SIGTERM is stopped at the deadline and confirmed gone", { skip, timeout: 120_000 }, async () => {
+	const work = mkdtempSync(join(tempRoot, "w-"));
+	const broker = await startExecBroker({ listen: { kind: "tcp" } });
+	try {
+		const platform = arch() === "arm64" ? "linux/arm64" : "linux/amd64";
+		const token = broker.register({ trial: "deadline/bare/1", image, workDir: work, workdir: "/tmp", platform, deadline: Date.now() + 5000 });
+		const t0 = Date.now();
+		const out = await new Promise<string>((resolve) => {
+			const c = connect((broker.endpoint as { port: number }).port, "127.0.0.1");
+			let o = "";
+			c.on("data", (d) => (o += d));
+			c.on("close", () => resolve(o));
+			c.on("error", () => resolve(o));
+			c.write(`${token}\n${JSON.stringify(["bash", "-c", "trap '' TERM; while :; do sleep 1; done"])}\n`);
+		});
+		assert.match(out, /deadline/);
+		assert.ok(Date.now() - t0 < 60_000, `took ${Date.now() - t0} ms`);
+		const mine = execFileSync("docker", ["ps", "-aq", "--filter", `label=pi-evals-owner=${ownerId()}`], { encoding: "utf8" }).trim();
+		assert.equal(mine, "", "the exec container outlived the deadline");
+		assert.deepEqual(await broker.unregister(token), { confirmed: true, leftovers: [] });
+	} finally {
+		await broker.close();
+	}
 });

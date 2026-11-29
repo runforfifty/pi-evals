@@ -182,7 +182,7 @@ test("broker: argv only, after the token; the docker command is fixed and networ
 	const dir = mkdtempSync(join(tempRoot, "b-"));
 	const docker = fakeDocker(dir);
 	const sock = join(dir, "e.sock");
-	const broker = await startExecBroker({ listen: { kind: "unix", path: sock }, docker: docker.bin });
+	const broker = await startExecBroker({ listen: { kind: "unix", path: sock }, confirmMs: 1000, docker: docker.bin });
 	try {
 		const target = { trial: "t1/bare/1", image: "img:1", workDir: "/host/work", workdir: "/app" };
 		const token = broker.register(target);
@@ -192,7 +192,8 @@ test("broker: argv only, after the token; the docker command is fixed and networ
 		assert.equal(r.out, `out:two words\n`);
 		assert.equal(r.err, "err\n");
 		const [call] = docker.calls();
-		const fixed = execDockerArgs(target, [], "NAME");
+		const id = (call?.find((a) => a.startsWith("pi-evals-exec=")) ?? "").slice("pi-evals-exec=".length);
+		const fixed = execDockerArgs(target, [], "NAME", id, call?.[call.indexOf("--cidfile") + 1]);
 		assert.deepEqual(call?.slice(call.length - 3), ["echo", evil, "two words"], "each argument arrives as itself");
 		assert.deepEqual(call?.slice(0, 3), ["run", "--rm", "--name"]);
 		assert.deepEqual(call?.slice(4, fixed.length), fixed.slice(4), "everything but the argv is pi-evals'");
@@ -225,7 +226,7 @@ test("broker: parseArgv takes only a non-empty array of strings", () => {
 test("broker: a token line too long is refused before anything else is read", async () => {
 	const dir = mkdtempSync(join(tempRoot, "b-"));
 	const docker = fakeDocker(dir);
-	const broker = await startExecBroker({ listen: { kind: "tcp" }, docker: docker.bin });
+	const broker = await startExecBroker({ listen: { kind: "tcp" }, confirmMs: 1000, docker: docker.bin });
 	try {
 		const reply = await new Promise<string>((resolve) => {
 			const c = connect((broker.endpoint as { port: number }).port, "127.0.0.1");

@@ -5,11 +5,18 @@
  * /work and copied over the image's work dir, and the argv passed as separate arguments to `"$@"`. Pi-evals chooses
  * the image, mounts and limits; the trial chooses only the argv, which never reaches a shell as text.
  *
+ * Every registration gets its own id: its containers are labelled with it, stopped by the ids Docker wrote to their
+ * cidfiles, and confirmed gone. A registration's deadline (the trial's) revokes its token and stops its containers.
+ *
  * Replies are NDJSON frames: `{"o": b64}` stdout, `{"e": b64}` stderr, then `{"x": exit}` or `{"err": message}`.
  */
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cidOf, confirmGone, dockerAsync, ownerId } from "./container.ts";
 import { closeServer, type Endpoint, listen } from "./listen.ts";
 
 export interface ExecTarget {
@@ -21,13 +28,22 @@ export interface ExecTarget {
 	workdir?: string;
 	platform?: string;
 	memory?: string;
+	/** The trial's absolute deadline (epoch ms): then the token is revoked and its containers stopped. */
+	deadline?: number;
+}
+
+export interface Revoked {
+	/** Docker confirmed every container of the registration gone. */
+	confirmed: boolean;
+	/** Container ids or names Docker still had. */
+	leftovers: string[];
 }
 
 export interface ExecBroker {
 	endpoint: Endpoint;
 	register(target: ExecTarget): string;
-	/** Forget the token and remove every container its trial still has. */
-	unregister(token: string): void;
+	/** Revoke the token: close its connections, stop its containers by id, and confirm them gone. */
+	unregister(token: string): Promise<Revoked>;
 	/** Commands run per trial so far. */
 	runs(trial: string): number;
 	close(): Promise<void>;
@@ -46,7 +62,10 @@ export const DEFAULT_HANDSHAKE_MS = 10_000;
 /** Connections open at once (pending or running), across trials. */
 const MAX_SOCKETS = 256;
 // Copies the trial's tree over the image's work dir, then runs the argv as given ("$@"): no word splitting, no eval.
-const SCRIPT = 'cd -- "$1" || exit 125; shift; cp -a /work/. . || exit 125; rm -rf .exp-check; exec "$@"';
+// No capabilities: ownership is not kept (root without CAP_CHOWN cannot give files to the host uid), modes and times are.
+const SCRIPT = 'cd -- "$1" || { echo "pi-evals: work dir $1 missing in the image" >&2; exit 125; }; shift; cp -R --preserve=mode,timestamps /work/. . || exit 125; rm -rf .exp-check; exec "$@"';
+/** Processes one exec container may run at once. */
+export const EXEC_PIDS_LIMIT = "2048";
 
 /** A label-safe form of a trial key. */
 export const labelOf = (trial: string) => trial.replace(/[^A-Za-z0-9_.-]/g, "_");
@@ -66,11 +85,13 @@ export function parseArgv(line: string): string[] | { refused: string } {
 }
 
 /** The fixed docker command for one request: everything but the trailing argv is pi-evals'. */
-export function execDockerArgs(t: ExecTarget, argv: string[], name: string): string[] {
+export function execDockerArgs(t: ExecTarget, argv: string[], name: string, id = labelOf(t.trial), cidfile?: string): string[] {
 	return [
 		"run", "--rm", "--name", name,
+		...(cidfile ? ["--cidfile", cidfile] : []),
 		"--network", "none",
-		"--label", "pi-evals-trial=1", "--label", `pi-evals-exec=${labelOf(t.trial)}`, "--label", `pi-evals-pid=${process.pid}`,
+		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", EXEC_PIDS_LIMIT,
+		"--label", "pi-evals-trial=1", "--label", `pi-evals-exec=${id}`, "--label", `pi-evals-owner=${ownerId()}`,
 		"--platform", t.platform ?? "linux/amd64",
 		"--memory", t.memory ?? "4g",
 		"-v", `${t.workDir}:/work:ro`,
@@ -124,6 +145,25 @@ function readLine(socket: Socket, max: number, pending: Buffer): Promise<{ line:
 	});
 }
 
+interface Live {
+	child: ChildProcess;
+	name: string;
+	cidfile: string;
+	exited: boolean;
+}
+
+interface Registration {
+	target: ExecTarget;
+	/** Unique per registration: two runs' same task, arm and rep never share it. */
+	id: string;
+	sockets: Set<Socket>;
+	live: Set<Live>;
+	timer?: NodeJS.Timeout;
+	revoking?: Promise<Revoked>;
+	/** Why the registration was revoked, when its callers are told (the deadline). */
+	notice?: string;
+}
+
 export async function startExecBroker(options: {
 	listen: { kind: "unix"; path: string } | { kind: "tcp" };
 	docker?: string;
@@ -131,26 +171,55 @@ export async function startExecBroker(options: {
 	onEvent?: (e: Record<string, unknown>) => void;
 	maxOutputBytes?: number;
 	handshakeMs?: number;
+	/** How long to wait for Docker to confirm a stopped container gone (default 60 s). */
+	confirmMs?: number;
 }): Promise<ExecBroker> {
 	const docker = options.docker ?? "docker";
 	const maxOutput = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT;
 	const handshakeMs = options.handshakeMs ?? DEFAULT_HANDSHAKE_MS;
-	const targets = new Map<string, ExecTarget>();
-	const live = new Map<string, Set<{ child: ChildProcess; name: string }>>();
+	const regs = new Map<string, Registration>();
 	const counts = new Map<string, number>();
-	/** Every open connection, and those that presented each token (pending or running). */
 	const sockets = new Set<Socket>();
-	const byToken = new Map<string, Set<Socket>>();
+	const cidDir = mkdtempSync(join(tmpdir(), "pi-evals-cid-"));
 	const emit = (e: Record<string, unknown>) => options.onEvent?.({ at: new Date().toISOString(), ...e });
-	// Cleanup never throws: a docker CLI that cannot start must not take the broker down.
-	const docker0 = (args: string[]) => {
-		try {
-			return spawnSync(docker, args, { env: options.env, encoding: "utf8", timeout: 30_000 }).stdout ?? "";
-		} catch {
-			return "";
-		}
+
+	/** Stop one container by the id Docker gave it (its name before it has one) and confirm it gone. */
+	const stopLive = async (l: Live): Promise<string | undefined> => {
+		if (!l.exited) l.child.kill("SIGKILL");
+		const ref = cidOf(l.cidfile) ?? l.name;
+		const gone = await confirmGone(ref, docker, options.env, options.confirmMs);
+		rmSync(l.cidfile, { force: true });
+		return gone ? undefined : ref;
 	};
-	const removeContainer = (name: string) => docker0(["rm", "-f", name]);
+
+	/** Revoke a token: refuse it at once, stop its containers and confirm them gone, then close its connections. */
+	const revoke = (token: string, why: string, notify = false): Promise<Revoked> => {
+		const reg = regs.get(token);
+		if (!reg) return Promise.resolve({ confirmed: true, leftovers: [] });
+		if (reg.revoking) return reg.revoking;
+		clearTimeout(reg.timer);
+		if (notify) reg.notice = `pi-evals exec broker: ${why}`;
+		reg.revoking = (async () => {
+			emit({ trial: reg.target.trial, revoked: why });
+			const leftovers = (await Promise.all([...reg.live].map(stopLive))).filter((x): x is string => Boolean(x));
+			for (const s of reg.sockets) {
+				if (reg.notice && !s.destroyed && !s.writableEnded) s.end(`${JSON.stringify({ err: reg.notice })}\n`);
+				else if (!reg.notice) s.destroy();
+			}
+			// Anything of this registration Docker still lists (its label is unique to it).
+			const listed = await dockerAsync(docker, ["ps", "-aq", "--filter", `label=pi-evals-exec=${reg.id}`], { env: options.env, timeoutMs: 30_000 });
+			for (const id of listed.stdout.split("\n").filter(Boolean)) if (!(await confirmGone(id, docker, options.env, options.confirmMs))) leftovers.push(id);
+			regs.delete(token);
+			const r = { confirmed: leftovers.length === 0 && listed.status === 0, leftovers };
+			if (!r.confirmed) emit({ trial: reg.target.trial, leftovers });
+			return r;
+		})();
+		return reg.revoking;
+	};
+	const live = (token: string) => {
+		const reg = regs.get(token);
+		return reg && !reg.revoking ? reg : undefined;
+	};
 
 	const server = createServer((socket) => {
 		socket.pause();
@@ -172,43 +241,36 @@ export async function startExecBroker(options: {
 		const serve = async () => {
 			const first = await readLine(socket, MAX_TOKEN_LINE, Buffer.alloc(0));
 			const token = first?.line.trim() ?? "";
-			if (!first || !targets.has(token)) return refuse("token");
-			const mineSockets = byToken.get(token) ?? new Set<Socket>();
-			byToken.set(token, mineSockets);
-			mineSockets.add(socket);
-			socket.on("close", () => mineSockets.delete(socket));
+			const reg0 = first ? live(token) : undefined;
+			if (!first || !reg0) return refuse("token");
+			reg0.sockets.add(socket);
+			socket.on("close", () => reg0.sockets.delete(socket));
 			const second = await readLine(socket, MAX_ARGV_BYTES, first.rest);
 			if (socket.destroyed) return;
 			if (!second) return refuse("argv too long or missing");
 			const argv = parseArgv(second.line);
 			if (!Array.isArray(argv)) return refuse(argv.refused);
-			// The token may have been revoked while the argv was on its way.
-			const target = targets.get(token);
-			if (!target) return refuse("token");
-			const mine = live.get(target.trial) ?? new Set();
-			live.set(target.trial, mine);
-			if (mine.size >= MAX_CONCURRENT) return refuse("too many commands at once");
+			// The token may have been revoked (or its deadline passed) while the argv was on its way.
+			const reg = live(token);
+			if (!reg || (reg.target.deadline !== undefined && Date.now() >= reg.target.deadline)) return refuse("token");
+			if ([...reg.live].filter((l) => !l.exited).length >= MAX_CONCURRENT) return refuse("too many commands at once");
 			clearTimeout(deadline);
-			const name = `pi-evals-exec-${labelOf(target.trial)}-${randomBytes(4).toString("hex")}`;
+			const name = `pi-evals-exec-${reg.id}-${randomBytes(4).toString("hex")}`;
+			const cidfile = join(cidDir, `${name}.cid`);
 			let child: ChildProcess;
 			try {
-				child = spawn(docker, execDockerArgs(target, argv, name), { env: options.env, stdio: ["ignore", "pipe", "pipe"] });
+				child = spawn(docker, execDockerArgs(reg.target, argv, name, reg.id, cidfile), { env: options.env, stdio: ["ignore", "pipe", "pipe"] });
 			} catch (error) {
 				frame({ err: `docker: ${error instanceof Error ? error.message : String(error)}` });
 				socket.end();
 				return;
 			}
-			const entry = { child, name };
-			mine.add(entry);
-			counts.set(target.trial, (counts.get(target.trial) ?? 0) + 1);
-			emit({ trial: target.trial, argc: argv.length });
-			let exited = false;
+			const entry: Live = { child, name, cidfile, exited: false };
+			reg.live.add(entry);
+			counts.set(reg.target.trial, (counts.get(reg.target.trial) ?? 0) + 1);
+			emit({ trial: reg.target.trial, argc: argv.length });
 			let sent = 0;
 			let over = false;
-			const stop = () => {
-				child.kill("SIGKILL");
-				removeContainer(name);
-			};
 			const forward = (key: "o" | "e") => (d: Buffer) => {
 				if (over) return;
 				if (sent + d.length > maxOutput) {
@@ -216,7 +278,7 @@ export async function startExecBroker(options: {
 					d = d.subarray(0, Math.max(0, maxOutput - sent));
 					if (d.length) frame({ [key]: d.toString("base64") });
 					frame({ err: `pi-evals exec broker: output limit (${maxOutput} bytes) reached; the command was stopped` });
-					stop();
+					void stopLive(entry).then(() => socket.end());
 					return;
 				}
 				sent += d.length;
@@ -232,21 +294,32 @@ export async function startExecBroker(options: {
 			};
 			child.stdout?.on("data", forward("o"));
 			child.stderr?.on("data", forward("e"));
+			const finish = () => {
+				entry.exited = true;
+				reg.live.delete(entry);
+				rmSync(cidfile, { force: true });
+			};
 			child.on("error", (error) => {
-				exited = true;
-				mine.delete(entry);
+				finish();
 				frame({ err: `docker: ${error.message}` });
 				socket.end();
 			});
 			child.on("close", (code, signal) => {
-				exited = true;
-				mine.delete(entry);
+				if (entry.exited) return;
+				finish();
+				// Revoked at the deadline: the revocation tells the caller once the container is confirmed gone.
+				if (reg.notice) return;
 				if (!over) frame({ x: code ?? (signal ? 128 + 9 : 1) });
 				socket.end();
 			});
-			// The caller went away (its tool call was cancelled, or its token revoked): stop the container too.
+			// The caller went away (its tool call was cancelled): stop the container, not only the CLI.
 			socket.on("close", () => {
-				if (!exited) stop();
+				if (entry.exited || !reg.live.has(entry)) return;
+				emit({ trial: reg.target.trial, cancelled: true });
+				void stopLive(entry).then((left) => {
+					reg.live.delete(entry);
+					if (left) emit({ trial: reg.target.trial, leftovers: [left] });
+				});
 			});
 			socket.resume();
 		};
@@ -257,38 +330,25 @@ export async function startExecBroker(options: {
 	});
 
 	const endpoint = await listen(server, options.listen);
-	const dropTrial = (trial: string) => {
-		for (const { child, name } of live.get(trial) ?? []) {
-			child.kill("SIGKILL");
-			removeContainer(name);
-		}
-		live.delete(trial);
-		for (const id of docker0(["ps", "-aq", "--filter", `label=pi-evals-exec=${labelOf(trial)}`]).split("\n").filter(Boolean)) removeContainer(id);
-	};
-	const dropToken = (token: string) => {
-		for (const s of byToken.get(token) ?? []) s.destroy();
-		byToken.delete(token);
-	};
 	return {
 		endpoint,
 		register(target) {
 			const token = randomBytes(24).toString("hex");
-			targets.set(token, target);
+			const reg: Registration = { target, id: randomBytes(8).toString("hex"), sockets: new Set(), live: new Set() };
+			regs.set(token, reg);
+			if (target.deadline !== undefined) {
+				reg.timer = setTimeout(() => void revoke(token, "trial deadline reached; the command was stopped", true), Math.max(0, target.deadline - Date.now()));
+				reg.timer.unref();
+			}
 			return token;
 		},
-		unregister(token) {
-			const t = targets.get(token);
-			targets.delete(token);
-			dropToken(token);
-			if (t && ![...targets.values()].some((o) => o.trial === t.trial)) dropTrial(t.trial);
-		},
+		unregister: (token) => revoke(token, "token revoked"),
 		runs: (trial) => counts.get(trial) ?? 0,
 		async close() {
-			for (const t of new Set([...targets.values()].map((x) => x.trial))) dropTrial(t);
-			for (const token of [...byToken.keys()]) dropToken(token);
-			targets.clear();
+			await Promise.all([...regs.keys()].map((t) => revoke(t, "broker closed")));
 			for (const s of sockets) s.destroy();
 			await closeServer(server);
+			rmSync(cidDir, { recursive: true, force: true });
 		},
 	};
 }

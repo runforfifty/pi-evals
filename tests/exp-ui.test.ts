@@ -107,28 +107,28 @@ test("trial: no PNG gives screenshot ok false and leaves the outcome alone", asy
 	assert.match(readFileSync(join(trialDir, "screenshot.log"), "utf8"), /build failed/);
 });
 
-function gated(mode: "ok" | "unstable" | "same") {
+async function gated(mode: "ok" | "unstable" | "same") {
 	const s = loadSuite(suite(mode));
 	const fixture = buildFixture(s, s.tasks[0], mkdtempSync(join(tmpdir(), "exp-ui-fx-")));
 	const shots = mkdtempSync(join(tmpdir(), "exp-ui-shots-"));
-	return { r: gate(s.tasks[0], fixture, { runs: 1, shotsDir: shots }), shots };
+	return { r: await gate(s.tasks[0], fixture, { runs: 1, shotsDir: shots }), shots };
 }
 
-test("gate: a stable reference shot that differs from the base passes and is kept", () => {
-	const { r, shots } = gated("ok");
+test("gate: a stable reference shot that differs from the base passes and is kept", async () => {
+	const { r, shots } = await gated("ok");
 	assert.ok(r.ok, r.lines.join("\n"));
 	assert.equal(r.lines.filter((l) => /reference run/.test(l)).length, 1, "--ref-runs 1 runs the reference once");
 	assert.ok(existsSync(join(shots, "base.png")) && existsSync(join(shots, "reference.png")));
 });
 
-test("gate: an unstable reference shot fails", () => {
-	const { r } = gated("unstable");
+test("gate: an unstable reference shot fails", async () => {
+	const { r } = await gated("unstable");
 	assert.equal(r.ok, false);
 	assert.ok(r.lines.some((l) => /FAIL reference screenshot differs between runs/.test(l)), r.lines.join("\n"));
 });
 
-test("gate: a reference shot equal to the base fails", () => {
-	const { r } = gated("same");
+test("gate: a reference shot equal to the base fails", async () => {
+	const { r } = await gated("same");
 	assert.equal(r.ok, false);
 	assert.ok(r.lines.some((l) => /FAIL reference screenshot equals the base's/.test(l)), r.lines.join("\n"));
 });

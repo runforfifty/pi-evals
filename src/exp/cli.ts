@@ -67,7 +67,7 @@ export async function expMain(args: string[]): Promise<number> {
 		for (const task of tasks) {
 			process.stdout.write(`${task.id} (${task.kind})\n`);
 			const fixture = buildFixture(suite, task, fixturesDir(), { rebuild: rest.includes("--rebuild"), log: (line) => process.stderr.write(`  ${line}\n`) });
-			const r = gate(task, fixture, { runs: refRuns, shotsDir: gateShotsDir(fixturesDir(), task.id) });
+			const r = await gate(task, fixture, { runs: refRuns, shotsDir: gateShotsDir(fixturesDir(), task.id) });
 			for (const line of r.lines) process.stdout.write(`  ${line}\n`);
 			if (!r.ok) failed++;
 		}

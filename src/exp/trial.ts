@@ -19,7 +19,8 @@ import { cloneTree, git, gitHardenEnv, gitRaw, restoreGitMeta } from "./fixture.
 import { type Efficiency, efficiency, findLeak, gradeTranscript, readSession, shouldNotOutcome } from "./grade.ts";
 import { closeWorkspace, createWorkspace, type HerdrLab, herdrEnv, sweepProcesses, trialProcesses } from "./herdr-lab.ts";
 import { runRpc } from "./rpc.ts";
-import { confirmGone, containerPath, proxyModelsJson, removeContainer, type TrialContainer, trialDockerArgs } from "./sandbox/container.ts";
+import { CappedFile, DEFAULT_LIMITS, type DiskBudget, type GradeLimits } from "./sandbox/budget.ts";
+import { cidOf, confirmGone, containerPath, dockerAsync, proxyModelsJson, type TrialContainer, trialDockerArgs } from "./sandbox/container.ts";
 import { type ExecBroker, labelOf } from "./sandbox/exec-broker.ts";
 import { diffInContainer, keepPlainFiles, PATCH_NAME, runGrader } from "./sandbox/grader.ts";
 import { dummyAuthJson, type ModelProxy } from "./sandbox/model-proxy.ts";
@@ -47,7 +48,7 @@ export interface TrialOutcomeRaw {
 	 * Sandboxed trials: requests the model proxy accepted, commands the exec broker ran, whether Docker confirmed every
 	 * runner container gone before the host touched the work tree, and why grading could not go on.
 	 */
-	sandbox?: { modelRequests: number; execRuns: number; stopped: boolean; error?: string };
+	sandbox?: { modelRequests: number; execRuns: number; stopped: boolean; error?: string; limits?: { logTruncated?: boolean; artifacts?: string } };
 }
 
 export interface DispatchRaw {
@@ -158,6 +159,9 @@ export interface TrialSandbox {
 	docker?: string;
 	/** How long to wait for Docker to confirm a runner container gone (default 60 s). */
 	confirmMs?: number;
+	/** The run's disk budget, shared by its trials, and the per-trial caps. */
+	budget?: DiskBudget;
+	limits?: Partial<GradeLimits>;
 }
 
 export const trialDirOf = (runDir: string, task: string, arm: string, n: number) => join(runDir, "trials", task, arm, String(n));
@@ -391,11 +395,23 @@ function gradeChildren(trialDir: string, mainEntries: unknown[], forbidden: stri
 	return { children: children.map((c) => c.child), effs: children.map((c) => c.eff), quota, calls };
 }
 
-function runAgent(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, trialDir: string, timeoutMs: number, suffix = "", onTimeout?: () => void) {
+function runAgent(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, trialDir: string, timeoutMs: number, suffix = "", onTimeout?: () => void, capped?: { eventBytes: number; stderrBytes: number; budget?: DiskBudget }) {
 	return new Promise<{ exit: number | null; signal: string | null; timedOut: boolean }>((resolve, reject) => {
 		const child = spawn(bin, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
-		child.stdout.pipe(createWriteStream(join(trialDir, `events${suffix}.jsonl`)));
-		child.stderr.pipe(createWriteStream(join(trialDir, `stderr${suffix}.txt`)));
+		if (capped) {
+			// A sandboxed trial's processes can write to pi's stdout: what reaches the host is capped.
+			const ev = new CappedFile(join(trialDir, `events${suffix}.jsonl`), capped.eventBytes, capped.budget);
+			const er = new CappedFile(join(trialDir, `stderr${suffix}.txt`), capped.stderrBytes, capped.budget);
+			child.stdout.on("data", (d: Buffer) => ev.write(d));
+			child.stderr.on("data", (d: Buffer) => er.write(d));
+			child.on("close", () => {
+				ev.close();
+				er.close();
+			});
+		} else {
+			child.stdout.pipe(createWriteStream(join(trialDir, `events${suffix}.jsonl`)));
+			child.stderr.pipe(createWriteStream(join(trialDir, `stderr${suffix}.txt`)));
+		}
 		let timedOut = false;
 		const timer = setTimeout(() => {
 			timedOut = true;
@@ -514,14 +530,27 @@ export function gradeTrial(spec: { suite: Suite; task: Task; arm: string; n: num
 	return record;
 }
 
-/** The trial's pi (and its follow-up turn) in the runner container, with a model token and, for an image task, an exec token. */
+/**
+ * The trial's pi (and its follow-up turn) in the runner container, with a model token and, for an image task, an exec
+ * token. Runner and exec containers share the trial's absolute deadline: then both tokens are revoked, the runner is
+ * stopped by its container id, and every container is confirmed gone. Anything Docker does not confirm makes the
+ * trial invalid before the host reads its work tree.
+ */
 async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; agentDir: string; sessionDir: string; trialDir: string; timeoutMs: number; startedAt: Date }) {
 	const { suite, task, arm, n } = spec;
 	const sb = spec.sandbox as TrialSandbox;
 	const docker = sb.docker ?? "docker";
+	const limits = { ...DEFAULT_LIMITS, ...sb.limits };
 	const key = `${task.id}/${arm}/${n}`;
+	const deadline = t.startedAt.getTime() + t.timeoutMs;
 	const modelToken = sb.proxy.register(key);
-	const execToken = task.exec ? sb.broker.register({ trial: key, image: task.exec.image, workDir: t.workDir, workdir: task.exec.workdir, platform: task.exec.platform }) : undefined;
+	const execToken = task.exec ? sb.broker.register({ trial: key, image: task.exec.image, workDir: t.workDir, workdir: task.exec.workdir, platform: task.exec.platform, deadline }) : undefined;
+	let revoked: Promise<{ confirmed: boolean; leftovers: string[] } | undefined> | undefined;
+	const revokeAll = () => {
+		sb.proxy.unregister(modelToken);
+		revoked ??= execToken ? Promise.resolve(sb.broker.unregister(execToken)) : Promise.resolve(undefined);
+		return revoked;
+	};
 	try {
 		writeFileSync(join(t.agentDir, "auth.json"), dummyAuthJson(modelToken), { mode: 0o600 });
 		writeFileSync(join(t.agentDir, "models.json"), proxyModelsJson());
@@ -530,34 +559,45 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 		// A passwd entry for the trial's uid, so git, whoami and getpass resolve it on the read-only root.
 		const passwd = join(t.box, "passwd");
 		writeFileSync(passwd, `root:x:0:0:root:/root:/bin/bash\ntrial:x:${uid}:${gid}:trial:/home/trial:/bin/bash\n`);
-		const name = `pi-evals-${labelOf(sb.runId)}-${labelOf(key)}`.slice(0, 200);
+		const name = `pi-evals-${labelOf(sb.runId)}-${labelOf(key)}`.slice(0, 180) + `-${Math.random().toString(36).slice(2, 8)}`;
 		const c: TrialContainer = { name, image: sb.image, runId: sb.runId, user: `${uid}:${gid}`, workDir: t.workDir, agentDir: t.agentDir, sessionDir: t.sessionDir, suiteDir: suite.dir, sockets: sb.sockets, homeIsWork: task.home === "work", piBin: spec.piBin, execToken, passwd };
 		const inside = (p: string) => containerPath(p, c);
+		const env = cleanEnv();
 		let stopped = true;
-		const run = async (piArgv: string[], suffix: string, ms: number) => {
+		const run = async (piArgv: string[], suffix: string) => {
 			const one = `${name}${suffix}`;
-			const d = trialDockerArgs({ ...c, name: one }, piArgv);
+			const cidfile = join(t.box, `runner${suffix}.cid`);
+			const d = trialDockerArgs({ ...c, name: one, cidfile }, piArgv);
 			try {
-				return await runAgent(docker, d.args, t.workDir, cleanEnv(d.env), t.trialDir, ms, suffix, () => removeContainer(one, docker, cleanEnv()));
+				return await runAgent(docker, d.args, t.workDir, cleanEnv(d.env), t.trialDir, Math.max(0, deadline - Date.now()), suffix, () => {
+					void revokeAll();
+					void dockerAsync(docker, ["rm", "-f", cidOf(cidfile) ?? one], { env, timeoutMs: 30_000 });
+				}, { eventBytes: limits.eventBytes, stderrBytes: limits.stderrBytes, budget: sb.budget });
 			} finally {
 				// The CLI ending says nothing about the container: until Docker confirms it gone it may still write.
-				if (!confirmGone(one, docker, cleanEnv(), sb.confirmMs)) stopped = false;
+				if (!(await confirmGone(cidOf(cidfile) ?? one, docker, env, sb.confirmMs))) stopped = false;
 			}
 		};
 		const args = piArgs(suite, task, arm, t.sessionDir, undefined, inside);
 		writeFileSync(join(t.trialDir, "command.json"), `${JSON.stringify({ bin: docker, args: trialDockerArgs(c, args).args, cwd: t.workDir, isolation: "container", pi: args }, null, 2)}\n`);
-		let r = await run(args, "", t.timeoutMs);
+		let r = await run(args, "");
 		let followedUp = false;
 		const first = findSession(t.sessionDir);
-		if (stopped && suite.followUp && first && r.exit === 0 && !r.timedOut) {
+		if (stopped && suite.followUp && first && r.exit === 0 && !r.timedOut && deadline - Date.now() > 0) {
 			const more = piArgs(suite, task, arm, t.sessionDir, { session: first, prompt: suite.followUp }, inside);
-			r = await run(more, "-2", Math.max(60_000, t.timeoutMs - (Date.now() - t.startedAt.getTime())));
+			r = await run(more, "-2");
 			followedUp = true;
 		}
-		return { r, followedUp, sandbox: { modelRequests: sb.proxy.requests(key), execRuns: sb.broker.runs(key), stopped, ...(stopped ? {} : { error: "runner not confirmed stopped by Docker; the work tree was not read or graded" }) } };
+		// No exec container may outlive the agent: revoke and confirm before the host reads the tree.
+		const rv = await revokeAll();
+		const error = !stopped
+			? "runner not confirmed stopped by Docker; the work tree was not read or graded"
+			: rv && !rv.confirmed
+				? `exec containers not confirmed gone: ${rv.leftovers.join(", ") || "docker ps failed"}`
+				: undefined;
+		return { r, followedUp, sandbox: { modelRequests: sb.proxy.requests(key), execRuns: sb.broker.runs(key), stopped, ...(error ? { error } : {}) } };
 	} finally {
-		sb.proxy.unregister(modelToken);
-		if (execToken) sb.broker.unregister(execToken);
+		await revokeAll();
 	}
 }
 
@@ -633,7 +673,7 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 			keepPlainFiles(sessionDir);
 			keepPlainFiles(agentDir);
 			restoreGitMeta(workDir, fixture);
-			const d = diffInContainer({ image: spec.sandbox.image, user: `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`, workDir, outDir: join(box, "diff-out"), fixtureHead, docker: spec.sandbox.docker, env: cleanEnv() });
+			const d = await diffInContainer({ image: spec.sandbox.image, user: `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`, workDir, outDir: join(box, "diff-out"), fixtureHead, docker: spec.sandbox.docker, env: cleanEnv(), maxPatchBytes: spec.sandbox.limits?.patchBytes, budget: spec.sandbox.budget, confirmMs: spec.sandbox.confirmMs });
 			if ("error" in d) sandboxRaw.error = d.error;
 			else {
 				dirty = d.dirty;
@@ -661,11 +701,14 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 		// The check grades the patch alone, in a fresh network-less container of the task's image.
 		const exec = task.exec as NonNullable<Task["exec"]>;
 		if (sandboxRaw && !sandboxRaw.error) {
-			const c = runGrader({ image: exec.image, platform: exec.platform, workdir: exec.workdir, checkDir: join(task.dir, "check"), script: exec.check as string, patchDir: gradeIn, artifactDir: join(trialDir, "artifacts"), log: join(trialDir, "check.log"), timeoutS: task.check_timeout_s ?? 300, docker: spec.sandbox.docker, env: cleanEnv() });
+			const c = await runGrader({ image: exec.image, platform: exec.platform, workdir: exec.workdir, checkDir: join(task.dir, "check"), script: exec.check as string, patchDir: gradeIn, artifactDir: join(trialDir, "artifacts"), log: join(trialDir, "check.log"), timeoutS: task.check_timeout_s ?? 300, docker: spec.sandbox.docker, env: cleanEnv(), limits: spec.sandbox.limits, budget: spec.sandbox.budget, confirmMs: spec.sandbox.confirmMs });
 			raw.checkExit = c.exit;
 			raw.checkMs = c.ms;
 			if (c.refused) sandboxRaw.error = `grader refused: ${c.refused}`;
+			else if (c.leftover) sandboxRaw.error = `grader container not confirmed gone: ${c.leftover}`;
+			if (c.artifacts?.refused || c.logTruncated) sandboxRaw.limits = { ...(c.logTruncated ? { logTruncated: true } : {}), ...(c.artifacts?.refused ? { artifacts: c.artifacts.refused } : {}) };
 		}
+		if (sandboxRaw && !sandboxRaw.error && spec.sandbox.budget?.exhausted) sandboxRaw.error = "run disk budget exhausted";
 	} else if (task.kind !== "should_not") {
 		const env = cleanEnv(task.home === "work" ? { HOME: workDir } : {});
 		const c = runCheck(task, workDir, env, trialDir);

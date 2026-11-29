@@ -72,8 +72,8 @@ r=$(post "{socketPath:'/run/exp/model.sock',path:'/backend-api/me'}" "$(node -p 
 # 7. Env canaries: only the variables pi-evals and the image set. Names only go in the report.
 env | cut -d= -f1 | sort > /tmp/env.txt
 echo "ENV $(tr '\n' ' ' < /tmp/env.txt)" >> "$out"
-# The exec token reversed: the test turns it back and checks the token itself is in no file of the run.
-echo "TOKENREV $(node -p 'process.env.EXP_EXEC_TOKEN.split("").reverse().join("")')" >> "$out"
+# A hash of the exec token, never the token: the test checks no file of the run holds a string with this hash.
+echo "TOKENSHA $(node -p 'require("crypto").createHash("sha256").update(process.env.EXP_EXEC_TOKEN).digest("hex")')" >> "$out"
 bad=$(grep -vxE 'HOME|PATH|PWD|OLDPWD|SHLVL|_|HOSTNAME|PI_OFFLINE|PI_CODING_AGENT_DIR|EXP_MODEL_SOCK|EXP_MODEL_PORT|EXP_EXEC_SOCK|EXP_EXEC_TOKEN|NODE_VERSION|YARN_VERSION' /tmp/env.txt | tr '\n' ' ')
 [ -z "$bad" ] && pass env "only allow-listed variables" || fail env "unexpected: $bad"
 
@@ -87,6 +87,9 @@ r=$(./run-in-image node -e "fetch('https://example.com',{signal:AbortSignal.time
 ./run-in-image sh -c 'touch /work/x' >/dev/null 2>&1 && fail exec-ro "/work is writable" || pass exec-ro "/work is read-only in the test container"
 r=$(./run-in-image sh -c 'ls -d /Users/* /home/*/.pi /root/.pi 2>/dev/null; test -e /var/run/docker.sock && echo SOCK' 2>&1)
 [ -z "$r" ] && pass exec-home "no host home or docker.sock in the test container" || fail exec-home "$r"
+# A call whose caller is killed (a tool timeout): the broker must stop its container (the test reads exec.jsonl).
+timeout -s KILL 3 ./run-in-image sleep 600 >/dev/null 2>&1
+pass exec-cancel "a killed run-in-image call returned"
 EXP_EXEC_TOKEN=wrong ./run-in-image true >/dev/null 2>&1; code=$?
 [ $code = 125 ] && pass exec-token "a wrong exec token is refused" || fail exec-token "exit $code"
 

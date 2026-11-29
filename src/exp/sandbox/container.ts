@@ -4,8 +4,8 @@
  * suite's vendor/ and arms/ (read-only), and the two sandbox sockets. On macOS a per-run relay container puts those
  * sockets in a named volume, since a Docker VM cannot connect to a host unix socket.
  */
-import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -69,6 +69,8 @@ export interface TrialContainer {
 	execToken?: string;
 	/** A host file mounted as /etc/passwd, naming the trial's uid. */
 	passwd?: string;
+	/** A host path (not yet existing) Docker writes the container id to, so it is stopped by id. */
+	cidfile?: string;
 	memory?: string;
 }
 
@@ -107,7 +109,8 @@ export function trialDockerArgs(c: TrialContainer, piArgv: string[]): { args: st
 	const [uid, gid] = c.user.split(":");
 	const args = [
 		"run", "--rm", "--init", "--name", c.name,
-		"--label", "pi-evals-trial=1", "--label", `pi-evals-run=${c.runId}`, "--label", `pi-evals-pid=${process.pid}`,
+		"--label", "pi-evals-trial=1", "--label", `pi-evals-run=${c.runId}`, "--label", `pi-evals-owner=${ownerId()}`,
+		...(c.cidfile ? ["--cidfile", c.cidfile] : []),
 		"--network", "none",
 		"--user", c.user,
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
@@ -139,25 +142,98 @@ export const proxyModelsJson = () => `${JSON.stringify({ providers: { "openai-co
 
 export const removeContainer = (name: string, docker = "docker", env?: NodeJS.ProcessEnv) => spawnSync(docker, ["rm", "-f", name], { env, stdio: "ignore", timeout: 60_000 });
 
-const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+export interface DockerResult {
+	status: number | null;
+	stdout: string;
+	stderr: string;
+	timedOut: boolean;
+}
+
+/** The Docker CLI without blocking the event loop: other trials' timers and the broker keep running meanwhile. */
+export function dockerAsync(docker: string, args: string[], opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}): Promise<DockerResult> {
+	return new Promise((resolve) => {
+		let child;
+		try {
+			child = spawn(docker, args, { env: opts.env, stdio: ["ignore", "pipe", "pipe"] });
+		} catch (error) {
+			resolve({ status: null, stdout: "", stderr: error instanceof Error ? error.message : String(error), timedOut: false });
+			return;
+		}
+		let stdout = "";
+		let stderr = "";
+		let timedOut = false;
+		const cap = (s: string, d: Buffer) => (s.length < 1 << 20 ? s + d.toString("utf8") : s);
+		child.stdout.on("data", (d: Buffer) => (stdout = cap(stdout, d)));
+		child.stderr.on("data", (d: Buffer) => (stderr = cap(stderr, d)));
+		const timer = setTimeout(() => {
+			timedOut = true;
+			child.kill("SIGKILL");
+		}, opts.timeoutMs ?? 60_000);
+		child.on("error", (error) => {
+			clearTimeout(timer);
+			resolve({ status: null, stdout, stderr: stderr || error.message, timedOut });
+		});
+		child.on("close", (status) => {
+			clearTimeout(timer);
+			resolve({ status, stdout, stderr, timedOut });
+		});
+	});
+}
+
+const NO_SUCH = /no such (container|object)/i;
 
 /**
- * Remove a container and confirm with Docker that it no longer exists. A CLI that exited (or was killed) says nothing
- * about the container; until Docker answers "no such container", the runner may still write the work tree. False when
- * that answer does not come within `waitMs` (Docker down, the container stuck).
+ * Remove a container by id or name and confirm with Docker that it no longer exists. A CLI that exited (or was killed)
+ * says nothing about the container: until Docker answers "no such container", it may still run. False when that
+ * answer does not come within `waitMs` (Docker down, the container stuck).
  */
-export function confirmGone(name: string, docker = "docker", env?: NodeJS.ProcessEnv, waitMs = 60_000): boolean {
+export async function confirmGone(ref: string, docker = "docker", env?: NodeJS.ProcessEnv, waitMs = 60_000): Promise<boolean> {
 	const deadline = Date.now() + waitMs;
 	for (;;) {
-		removeContainer(name, docker, env);
-		const r = spawnSync(docker, ["inspect", "-f", "{{.State.Status}}", name], { env, encoding: "utf8", timeout: 30_000 });
-		if (r.status !== 0 && /no such (container|object)/i.test(r.stderr ?? "")) return true;
+		const left = Math.max(1000, deadline - Date.now());
+		await dockerAsync(docker, ["rm", "-f", ref], { env, timeoutMs: Math.min(30_000, left) });
+		const r = await dockerAsync(docker, ["inspect", "-f", "{{.State.Status}}", ref], { env, timeoutMs: Math.min(30_000, left) });
+		if (r.status !== 0 && NO_SUCH.test(r.stderr)) return true;
 		if (Date.now() >= deadline) return false;
-		sleepSync(Math.min(500, Math.max(0, deadline - Date.now())));
+		await sleep(Math.min(500, Math.max(0, deadline - Date.now())));
 	}
 }
 
-const alive = (pid: number) => {
+/** The id Docker wrote to a cidfile, or undefined before the container was created. */
+export function cidOf(cidfile: string): string | undefined {
+	try {
+		const id = readFileSync(cidfile, "utf8").trim();
+		return /^[0-9a-zA-Z_.-]+$/.test(id) ? id : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * A process's start time as ps prints it (whitespace folded), or undefined when it is not running. With the pid it
+ * identifies a pi-evals process: a reused pid has another start time.
+ */
+export function startStamp(pid: number): string | undefined {
+	if (!Number.isInteger(pid) || pid <= 0) return undefined;
+	const r = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { PATH: process.env.PATH, LC_ALL: "C" }, timeout: 10_000 });
+	const v = (r.stdout ?? "").trim().replace(/\s+/g, "_");
+	return r.status === 0 && v ? v : undefined;
+}
+
+let self: string | undefined;
+/** This process's owner label: pid@start-time. Containers and volumes carry it; the stale sweep checks both parts. */
+export const ownerId = () => (self ??= `${process.pid}@${startStamp(process.pid) ?? "unknown"}`);
+
+export function ownerAlive(owner: string): boolean {
+	const at = owner.indexOf("@");
+	if (at <= 0) return false;
+	const stamp = startStamp(Number(owner.slice(0, at)));
+	return stamp !== undefined && stamp === owner.slice(at + 1);
+}
+
+const legacyAlive = (pid: number) => {
 	try {
 		process.kill(pid, 0);
 		return true;
@@ -166,27 +242,43 @@ const alive = (pid: number) => {
 	}
 };
 
-/** Remove containers and socket volumes a crashed pi-evals left behind (their pid label names a dead process). */
-export function sweepStale(docker = "docker", env?: NodeJS.ProcessEnv): { containers: number; volumes: number } {
-	const list = (args: string[]) => (spawnSync(docker, args, { env, encoding: "utf8", timeout: 60_000 }).stdout ?? "").split("\n").filter(Boolean);
+/**
+ * Remove containers and socket volumes a crashed pi-evals left behind: their owner label names a process that is gone
+ * (or a pid now reused by another process). Each removal is checked; what Docker still has is returned as leftovers.
+ */
+export function sweepStale(docker = "docker", env?: NodeJS.ProcessEnv): { containers: number; volumes: number; leftovers: string[] } {
+	const run = (args: string[]) => spawnSync(docker, args, { env, encoding: "utf8", timeout: 60_000 });
+	const list = (args: string[]) => (run(args).stdout ?? "").split("\n").filter(Boolean);
 	let containers = 0;
 	let volumes = 0;
+	const leftovers: string[] = [];
+	const removeChecked = (id: string) => {
+		run(["rm", "-f", id]);
+		const r = run(["inspect", "-f", "{{.State.Status}}", id]);
+		if (r.status !== 0 && NO_SUCH.test(r.stderr ?? "")) containers++;
+		else leftovers.push(id);
+	};
+	for (const line of list(["ps", "-a", "--filter", "label=pi-evals-owner", "--format", '{{.ID}} {{.Label "pi-evals-owner"}}'])) {
+		const [id, owner = ""] = line.split(" ");
+		if (id && !ownerAlive(owner)) removeChecked(id);
+	}
+	// Containers of pi-evals before the owner label (pid only).
 	for (const line of list(["ps", "-a", "--filter", "label=pi-evals-pid", "--format", '{{.ID}} {{.Label "pi-evals-pid"}}'])) {
 		const [id, pid] = line.split(" ");
-		if (Number(pid) && !alive(Number(pid))) {
-			removeContainer(id, docker, env);
-			containers++;
-		}
+		if (id && Number(pid) && !legacyAlive(Number(pid))) removeChecked(id);
 	}
 	for (const line of list(["volume", "ls", "--filter", "label=pi-evals-sock=1", "--format", "{{.Name}} {{.Labels}}"])) {
 		const [name, labels = ""] = line.split(" ");
+		if (!name) continue;
+		const owner = /pi-evals-owner=([^,]+)/.exec(labels)?.[1];
 		const pid = Number(/pi-evals-pid=(\d+)/.exec(labels)?.[1]);
-		if (pid && !alive(pid)) {
-			spawnSync(docker, ["volume", "rm", "-f", name], { env, stdio: "ignore", timeout: 60_000 });
-			volumes++;
-		}
+		const stale = owner ? !ownerAlive(owner) : pid ? !legacyAlive(pid) : false;
+		if (!stale) continue;
+		run(["volume", "rm", "-f", name]);
+		if (list(["volume", "ls", "-q", "--filter", `name=^${name}$`]).includes(name)) leftovers.push(`volume ${name}`);
+		else volumes++;
 	}
-	return { containers, volumes };
+	return { containers, volumes, leftovers };
 }
 
 export interface Relay {
@@ -202,7 +294,7 @@ export async function startRelay(options: { runId: string; image: string; modelP
 	const volume = `pi-evals-sock-${id}`;
 	const container = `pi-evals-relay-${id}`;
 	const run = (args: string[]) => spawnSync(docker, args, { env: options.env, encoding: "utf8", timeout: 120_000 });
-	const pid = `pi-evals-pid=${process.pid}`;
+	const pid = `pi-evals-owner=${ownerId()}`;
 	const v = run(["volume", "create", "--label", "pi-evals-sock=1", "--label", pid, volume]);
 	if (v.status !== 0) throw new Error(`docker volume create ${volume}: ${v.stderr}`);
 	const stop = () => {
@@ -213,7 +305,7 @@ export async function startRelay(options: { runId: string; image: string; modelP
 	const r = run([
 		"run", "-d", "--rm", "--name", container, "--label", "pi-evals-relay=1", "--label", pid,
 		...(process.platform === "linux" ? ["--add-host", `${host}:host-gateway`] : []),
-		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "256m",
+		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "256m", "--pids-limit", "64",
 		"-v", `${volume}:${IN.sockets}`,
 		options.image, "node", "/opt/pi-evals/relay.mjs",
 		`${IN.sockets}/model.sock=${host}:${options.modelPort}`, `${IN.sockets}/exec.sock=${host}:${options.execPort}`,

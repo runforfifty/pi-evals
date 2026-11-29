@@ -105,7 +105,7 @@ const target = { trial: "t/a/1", image: "img:1", workDir: "/w" };
 test("ISO-04: an argv line, an argument or the total past its bound is refused even when its newline came in the same chunk", async () => {
 	const dir = mkdtempSync(join(tempRoot, "b-"));
 	const docker = fakeDocker(dir);
-	const broker = await startExecBroker({ listen: { kind: "tcp" }, docker: docker.bin });
+	const broker = await startExecBroker({ listen: { kind: "tcp" }, confirmMs: 1000, docker: docker.bin });
 	try {
 		const token = broker.register(target);
 		const big = (n: number) => `${token}\n${JSON.stringify(["echo", "x".repeat(n)])}\n`;
@@ -135,7 +135,7 @@ test("ISO-04: a docker spawn that throws synchronously is reported, and the brok
 test("ISO-04: output past the per-call cap stops the command", async () => {
 	const dir = mkdtempSync(join(tempRoot, "b-"));
 	const docker = fakeDocker(dir, "head -c 5000000 /dev/zero");
-	const broker = await startExecBroker({ listen: { kind: "tcp" }, docker: docker.bin, maxOutputBytes: 1_000_000 });
+	const broker = await startExecBroker({ listen: { kind: "tcp" }, confirmMs: 1000, docker: docker.bin, maxOutputBytes: 1_000_000 });
 	try {
 		const token = broker.register(target);
 		const r = await exchange(port(broker), `${token}\n["x"]\n`, 15_000);
@@ -151,7 +151,7 @@ test("ISO-04: output waits for a slow reader (socket backpressure)", async () =>
 	const dir = mkdtempSync(join(tempRoot, "b-"));
 	const done = join(dir, "done");
 	const docker = fakeDocker(dir, `head -c 16000000 /dev/zero; touch ${done}`);
-	const broker = await startExecBroker({ listen: { kind: "tcp" }, docker: docker.bin });
+	const broker = await startExecBroker({ listen: { kind: "tcp" }, confirmMs: 1000, docker: docker.bin });
 	try {
 		const token = broker.register(target);
 		const c: Socket = connect(port(broker), "127.0.0.1");
@@ -180,7 +180,7 @@ test("ISO-05: a connection that does not finish the handshake in time is closed"
 test("ISO-05: close() returns with silent connections open; a revoked token closes its connections and runs nothing", async () => {
 	const dir = mkdtempSync(join(tempRoot, "b-"));
 	const docker = fakeDocker(dir);
-	const broker = await startExecBroker({ listen: { kind: "tcp" }, docker: docker.bin });
+	const broker = await startExecBroker({ listen: { kind: "tcp" }, confirmMs: 1000, docker: docker.bin });
 	const token = broker.register(target);
 	const c = connect(port(broker), "127.0.0.1");
 	let closed = false;

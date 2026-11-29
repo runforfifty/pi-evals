@@ -54,16 +54,16 @@ test("ISO-01/02: the grader container gets the patch and the check read-only, no
 	assert.deepEqual(args.slice(-3), ["bash", "/app", "grade.sh"]);
 });
 
-test("ISO-02: grading is refused when the grader container would have a network", () => {
+test("ISO-02: grading is refused when the grader container would have a network", async () => {
 	const dir = mkdtempSync(join(tempRoot, "d-"));
 	const docker = fakeDocker(dir, { network: "bridge" });
 	mkdirSync(join(dir, "art"));
-	const r = runGrader({ ...grader, artifactDir: join(dir, "art"), log: join(dir, "check.log"), timeoutS: 30, docker: docker.bin });
+	const r = await runGrader({ ...grader, artifactDir: join(dir, "art"), log: join(dir, "check.log"), timeoutS: 30, docker: docker.bin, confirmMs: 500 });
 	assert.equal(r.exit, null);
 	assert.match(r.refused ?? "", /network/);
 	assert.ok(!docker.calls().some((c) => c.startsWith("start")), "never started");
 	assert.ok(docker.calls().some((c) => c.startsWith("rm -f")), "the created container is removed");
-	const ok = runGrader({ ...grader, artifactDir: join(dir, "art"), log: join(dir, "check.log"), timeoutS: 30, docker: fakeDocker(mkdtempSync(join(tempRoot, "d-"))).bin });
+	const ok = await runGrader({ ...grader, artifactDir: join(dir, "art"), log: join(dir, "check.log"), timeoutS: 30, docker: fakeDocker(mkdtempSync(join(tempRoot, "d-")), { inspectGone: true }).bin });
 	assert.equal(ok.exit, 0);
 	assert.match(readFileSync(join(dir, "check.log"), "utf8"), /graded/);
 });
@@ -78,14 +78,14 @@ test("ISO-01: the diff runs in a network-less runner container with git config a
 	const script = args[args.indexOf("-c") + 1] ?? "";
 	assert.match(script, /core\.fsmonitor= /);
 	assert.match(script, /core\.hooksPath=\/dev\/null/);
-	assert.equal(args.at(-1), "abc");
+	assert.equal(args.at(-2), "abc");
 });
 
-test("ISO-03: confirmGone only when Docker says the container does not exist", () => {
+test("ISO-03: confirmGone only when Docker says the container does not exist", async () => {
 	const gone = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { inspectGone: true });
-	assert.equal(confirmGone("n", gone.bin, undefined, 1000), true);
+	assert.equal(await confirmGone("n", gone.bin, undefined, 1000), true);
 	const down = fakeDocker(mkdtempSync(join(tempRoot, "d-")));
-	assert.equal(confirmGone("n", down.bin, undefined, 600), false);
+	assert.equal(await confirmGone("n", down.bin, undefined, 600), false);
 });
 
 test("ISO-03: a runner Docker cannot confirm stopped makes the trial invalid; nothing reads or grades its work tree", async () => {
@@ -110,7 +110,7 @@ test("ISO-03: a runner Docker cannot confirm stopped makes the trial invalid; no
 		confirmMs: 500,
 		sockets: { kind: "volume", name: "v" },
 		proxy: { endpoint: { kind: "tcp", host: "127.0.0.1", port: 1 }, register: () => "m", unregister() {}, requests: () => 0, close: async () => {} },
-		broker: { endpoint: { kind: "tcp", host: "127.0.0.1", port: 1 }, register: () => "e", unregister() {}, runs: () => 0, close: async () => {} },
+		broker: { endpoint: { kind: "tcp", host: "127.0.0.1", port: 1 }, register: () => "e", unregister: async () => ({ confirmed: true, leftovers: [] }), runs: () => 0, close: async () => {} },
 	};
 	const runDir = mkdtempSync(join(tempRoot, "run-"));
 	const r = await runTrial({ suite, task: suite.tasks[0]!, arm: "bare", n: 1, runDir, fixture, sandbox });

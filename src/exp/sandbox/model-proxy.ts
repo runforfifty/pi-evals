@@ -76,6 +76,8 @@ export async function piCredentials(authPath: string): Promise<() => Promise<Rea
 
 // Never forwarded: hop-by-hop, the trial's own auth, and anything naming the client.
 const DROP = new Set(["connection", "keep-alive", "proxy-connection", "proxy-authorization", "proxy-authenticate", "te", "trailer", "transfer-encoding", "upgrade", "host", "authorization", "chatgpt-account-id", "cookie", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"]);
+/** Headers of a 101 handshake reply passed back to the trial (Upgrade and Connection are written fresh). */
+const WS_KEEP = new Set(["sec-websocket-accept", "sec-websocket-protocol", "sec-websocket-extensions"]);
 const DROP_BACK = new Set(["connection", "keep-alive", "transfer-encoding", "set-cookie", "upgrade"]);
 
 /** The headers sent upstream: the trial's, minus DROP, plus the real credential. */
@@ -197,7 +199,8 @@ export async function startModelProxy(options: {
 			socket.end(`HTTP/1.1 ${status} Refused\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n${JSON.stringify({ error: { message: `pi-evals model proxy: refused (${reason})` } })}\n`);
 		};
 		const isWs = String(req.headers.upgrade ?? "").toLowerCase() === "websocket";
-		const a = isWs ? admit(req, true) : { status: 403, reason: "upgrade" };
+		// As for plain HTTP: an Expect header is refused before the token is looked at.
+		const a = req.headers.expect !== undefined ? { status: 417, reason: "expect" } : isWs ? admit(req, true) : { status: 403, reason: "upgrade" };
 		if ("status" in a) {
 			emit({ status: a.status, denied: a.reason });
 			return refuse(a.status, a.reason);
@@ -208,8 +211,9 @@ export async function startModelProxy(options: {
 				up.on("upgrade", (ur, upSocket, upHead) => {
 					sockets.add(upSocket);
 					upSocket.on("close", () => sockets.delete(upSocket));
-					const lines = [`HTTP/1.1 ${ur.statusCode ?? 101} ${ur.statusMessage ?? "Switching Protocols"}`];
-					for (let i = 0; i < ur.rawHeaders.length; i += 2) if (ur.rawHeaders[i].toLowerCase() !== "set-cookie") lines.push(`${ur.rawHeaders[i]}: ${ur.rawHeaders[i + 1]}`);
+					// The handshake reply carries the WebSocket headers only; upstream's others stay here.
+					const lines = [`HTTP/1.1 ${ur.statusCode ?? 101} ${ur.statusMessage ?? "Switching Protocols"}`, "Upgrade: websocket", "Connection: Upgrade"];
+					for (let i = 0; i < ur.rawHeaders.length; i += 2) if (WS_KEEP.has(ur.rawHeaders[i].toLowerCase())) lines.push(`${ur.rawHeaders[i]}: ${ur.rawHeaders[i + 1]}`);
 					socket.write(`${lines.join("\r\n")}\r\n\r\n`);
 					if (upHead.length) socket.write(upHead);
 					if (head.length) upSocket.write(head);
@@ -221,9 +225,10 @@ export async function startModelProxy(options: {
 				});
 				up.on("response", (ur) => {
 					const lines = [`HTTP/1.1 ${ur.statusCode} ${ur.statusMessage ?? ""}`];
+					const named = connectionNamed(ur.headers.connection);
 					for (let i = 0; i < ur.rawHeaders.length; i += 2) {
 						const k = ur.rawHeaders[i].toLowerCase();
-						if (!DROP_BACK.has(k) && k !== "content-length") lines.push(`${ur.rawHeaders[i]}: ${ur.rawHeaders[i + 1]}`);
+						if (!DROP_BACK.has(k) && !named.has(k) && k !== "content-length") lines.push(`${ur.rawHeaders[i]}: ${ur.rawHeaders[i + 1]}`);
 					}
 					socket.write(`${lines.join("\r\n")}\r\nconnection: close\r\n\r\n`);
 					ur.pipe(socket);

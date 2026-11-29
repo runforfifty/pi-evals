@@ -6,6 +6,9 @@
 - Host git in a trial's work tree runs with the fixture's `.git/config` and hooks restored, and with fsmonitor and hooks off. A check's env gets the same settings. The host env passed to checks and the Docker CLI is now an allow-list.
 - Sandboxed grading runs no trial code on the host. The patch is made in a network-less runner container once Docker confirms the runner gone (a runner it cannot confirm makes the trial invalid, ungraded). The check is the task's `exec.check`, run in a fresh `--network none` container of the task image with only `check/` and the patch. `exp check` gates such tasks the same way. Sandboxed runs refuse tasks without `exec.check` and screenshot tasks.
 - The exec broker bounds request sizes, times out unfinished handshakes, caps output per call, respects backpressure, and closes a revoked token's connections. The model proxy refuses `Expect` before checking the token, drops headers its `Connection` header names, and logs refusals without the URL.
+- One absolute deadline per trial covers the runner and its exec containers: at the deadline both tokens are revoked, every container is stopped by its id and confirmed gone, and an unconfirmed one makes the trial invalid. Grading and container cleanup are asynchronous. Exec labels are unique per registration, and cleanup goes by the registered container ids.
+- Disk caps on check.log, the patch, events and stderr, a streamed and checked artifact import, capped proxy and exec logs, and a 4 GiB budget per run.
+- Exec, grader and diff containers drop all capabilities and set `no-new-privileges` and a pids limit. Stale sandbox resources are owned by pid and start time; the sweep checks each removal and reports leftovers. The WebSocket path refuses `Expect` and passes back only WebSocket headers.
 - `--unsafe-host` keeps the old host runner, for macOS only. Dispatch suites and image-less tasks need it until they are sandboxed.
 
 ## 0.11.1

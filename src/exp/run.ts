@@ -11,6 +11,7 @@ import { buildFixture } from "./fixture.ts";
 import { type HerdrLab, startHerdrLab, stopHerdrLab } from "./herdr-lab.ts";
 import { summarize } from "./summary.ts";
 import { loadSuite, type Suite, type Task } from "./task.ts";
+import { DEFAULT_RUN_BUDGET, DiskBudget } from "./sandbox/budget.ts";
 import { imageId, type Relay, runnerImageTag, startRelay, sweepStale } from "./sandbox/container.ts";
 import { type ExecBroker, startExecBroker } from "./sandbox/exec-broker.ts";
 import { defaultTransport, type Transport } from "./sandbox/listen.ts";
@@ -18,7 +19,9 @@ import { type ModelProxy, piCredentials, type RealCredential, startModelProxy } 
 import { cleanEnv, gradeTrial, labEnv, runTrial, type TrialRecord, type TrialSandbox, trialDirOf } from "./trial.ts";
 
 /** Bumped when what a sandboxed trial can reach changes; recorded in run.json. */
-export const ISOLATION_REV = 1;
+export const ISOLATION_REV = 2;
+/** Lines each of proxy.jsonl and exec.jsonl keeps. */
+const LOG_LINES = 20_000;
 
 export const experimentsDir = (env: NodeJS.ProcessEnv = process.env) => join(stateDir(env), "experiments");
 export const fixturesDir = (env: NodeJS.ProcessEnv = process.env) => join(stateDir(env), "fixtures");
@@ -46,6 +49,8 @@ export interface RunOptions {
 	transport?: Transport;
 	/** Tests: the model proxy's upstream instead of chatgpt.com. */
 	proxyUpstream?: string;
+	/** Sandboxed runs: host disk all trials together may fill through logs, patches and artifacts (default 4 GiB). */
+	runDiskBytes?: number;
 	onProgress?: (event: Record<string, unknown>) => void;
 }
 
@@ -116,13 +121,23 @@ async function openSandbox(options: RunOptions, id: string, runDir: string): Pro
 	const imgId = imageId(image, docker);
 	if (!imgId) throw new Error(`runner image ${image} is missing: build it with \`pi-evals exp image build${options.runnerImage ? ` --tag ${image}` : ""}\``);
 	const pi = safe(() => execFileSync(docker, ["image", "inspect", "-f", '{{index .Config.Labels "pi-evals.pi-version"}}', image], { encoding: "utf8", env, stdio: ["ignore", "pipe", "ignore"] }).trim());
-	sweepStale(docker, env);
+	// What a crashed pi-evals left: each removal is checked, and anything Docker kept is reported.
+	const swept = sweepStale(docker, env);
+	if (swept.containers || swept.volumes || swept.leftovers.length) options.onProgress?.({ sweep: swept });
+	if (swept.leftovers.length) options.onProgress?.({ monitorOutcome: { status: "warning", message: `stale sandbox resources Docker did not remove: ${swept.leftovers.join(", ")}` } });
 	const creds = await piCredentials(options.authFile ?? join(homedir(), ".pi", "agent", "auth.json"));
 	// Fail before any trial when the proxy could never authorize one.
 	await creds();
 	const credentials: () => Promise<RealCredential> = creds;
 	const transport = options.transport ?? defaultTransport();
-	const log = (file: string) => (e: Record<string, unknown>) => appendFileSync(join(runDir, file), `${JSON.stringify(e)}\n`);
+	// A trial can make the proxy and broker refuse it over and over: each log keeps its first lines only.
+	const log = (file: string) => {
+		let lines = 0;
+		return (e: Record<string, unknown>) => {
+			if (++lines > LOG_LINES) return;
+			appendFileSync(join(runDir, file), `${JSON.stringify(lines === LOG_LINES ? { at: e.at, capped: `${LOG_LINES} lines; later events not logged` } : e)}\n`);
+		};
+	};
 	// Socket paths stay short (sun_path is 104 bytes on macOS).
 	const sockDir = transport === "unix" ? mkdtempSync("/tmp/pi-evals-") : undefined;
 	let proxy: ModelProxy | undefined;
@@ -140,7 +155,7 @@ async function openSandbox(options: RunOptions, id: string, runDir: string): Pro
 			relay = await startRelay({ runId: id, image, modelPort: port(proxy.endpoint), execPort: port(broker.endpoint), docker, env });
 			sockets = { kind: "volume", name: relay.volume };
 		}
-		return { trial: { runId: id, image, proxy, broker, sockets, docker }, isolation: { mode: "container", rev: ISOLATION_REV, image, imageId: imgId, transport }, ...(pi ? { pi } : {}), close };
+		return { trial: { runId: id, image, proxy, broker, sockets, docker, budget: new DiskBudget(options.runDiskBytes ?? DEFAULT_RUN_BUDGET) }, isolation: { mode: "container", rev: ISOLATION_REV, image, imageId: imgId, transport }, ...(pi ? { pi } : {}), close };
 	} catch (error) {
 		await close();
 		throw error;
@@ -266,6 +281,7 @@ async function runWith(options: RunOptions, suite: Suite, tasks: Task[], id: str
 			record = await runTrial(spec);
 		}
 		if (record.quota) stopped = `quota refusal in ${job.task.id}/${job.arm}/${job.n}`;
+		else if (record.invalid?.includes("run disk budget exhausted")) stopped = `run disk budget exhausted in ${job.task.id}/${job.arm}/${job.n}`;
 		// pi that wrote no session did not start (a bad flag, a missing extension file): every later trial would fail too.
 		else if (record.invalid === "no_session") stopped = `pi wrote no session in ${job.task.id}/${job.arm}/${job.n}; see its stderr.txt`;
 		appendFileSync(join(runDir, "results.jsonl"), `${JSON.stringify(record)}\n`);

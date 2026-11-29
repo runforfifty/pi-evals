@@ -35,25 +35,26 @@ function check(task: Task, work: string): { exit: number | null; ms: number; tai
 }
 
 /** The gate of a task graded in a container (`exec.check`): an empty patch must fail, the reference patch must pass. */
-function containerGate(task: Task, lines: string[], fail: (l: string) => void, ok: () => boolean, runs: number): GateResult {
+async function containerGate(task: Task, lines: string[], fail: (l: string) => void, ok: () => boolean, runs: number): Promise<GateResult> {
 	const exec = task.exec as NonNullable<Task["exec"]>;
 	const box = mkdtempSync(join(tmpdir(), `pi-evals-gate-${task.id}-`));
-	const grade = (patch: string | undefined, label: string) => {
+	const grade = async (patch: string | undefined, label: string) => {
 		const dir = join(box, `${label}-in`);
 		mkdirSync(dir);
 		if (patch) copyFileSync(patch, join(dir, PATCH_NAME));
 		else writeFileSync(join(dir, PATCH_NAME), "");
 		const log = join(box, `${label}.log`);
-		const r = runGrader({ image: exec.image, platform: exec.platform, workdir: exec.workdir, checkDir: join(task.dir, "check"), script: exec.check as string, patchDir: dir, artifactDir: join(box, `${label}-artifacts`), log, timeoutS: task.check_timeout_s ?? 300 });
+		const r = await runGrader({ image: exec.image, platform: exec.platform, workdir: exec.workdir, checkDir: join(task.dir, "check"), script: exec.check as string, patchDir: dir, artifactDir: join(box, `${label}-artifacts`), log, timeoutS: task.check_timeout_s ?? 300 });
 		const tail = readFileSync(log, "utf8").trim().split("\n").slice(-3).join(" | ");
+		if (r.leftover) fail(`${label}: grading container ${r.leftover} not confirmed gone`);
 		return { ...r, tail };
 	};
 	try {
-		const b = grade(undefined, "base");
+		const b = await grade(undefined, "base");
 		if (b.exit === 0) fail(`base passes the check (${b.tail})`);
 		else lines.push(`ok   base fails the check in a container (exit ${b.exit}${b.refused ? `, refused: ${b.refused}` : ""}, ${(b.ms / 1000).toFixed(1)} s: ${b.tail})`);
 		for (let i = 1; i <= runs; i++) {
-			const r = grade(join(task.dir, task.reference.patch as string), `reference-${i}`);
+			const r = await grade(join(task.dir, task.reference.patch as string), `reference-${i}`);
 			if (r.exit !== 0) fail(`reference run ${i} fails the check (exit ${r.exit}${r.refused ? `, refused: ${r.refused}` : ""}: ${r.tail})`);
 			else if (r.ms > limitMs(task)) fail(`reference run ${i} takes ${(r.ms / 1000).toFixed(0)} s (limit ${limitMs(task) / 1000} s)`);
 			else lines.push(`ok   reference run ${i} passes in a container (${(r.ms / 1000).toFixed(1)} s)`);
@@ -68,7 +69,7 @@ function containerGate(task: Task, lines: string[], fail: (l: string) => void, o
  * `runs` reference runs (default 3; `exp check --ref-runs` lowers it for slow verifiers). A task with `screenshot` also
  * passes the screenshot gate, its shots kept in `shotsDir` (default inside the throwaway gate dir).
  */
-export function gate(task: Task, fixture: string, options: { runs?: number; shotsDir?: string } = {}): GateResult {
+export async function gate(task: Task, fixture: string, options: { runs?: number; shotsDir?: string } = {}): Promise<GateResult> {
 	const lines: string[] = [];
 	let ok = true;
 	const fail = (line: string) => {

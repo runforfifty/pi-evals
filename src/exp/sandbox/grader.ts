@@ -1,27 +1,38 @@
 /**
- * Grading a sandboxed trial without running any of its code on the host.
+ * Grading a sandboxed trial without running any of its code on the host, and without blocking the event loop (other
+ * trials' deadlines and the exec broker keep running while one trial grades).
  *
  * - The diff: once the runner is confirmed gone, a network-less runner container (as the host user, read-only root,
- *   no global git config, fsmonitor and hooks off) runs `git status`, `git add -A` and `git diff --cached --binary`
- *   in the work tree and writes the patch to a fresh out dir. The host only reads that regular file.
+ *   no capabilities, no global git config, fsmonitor and hooks off) runs `git status`, `git add -A` and
+ *   `git diff --cached --binary` in the work tree and writes at most the patch cap to a fresh out dir.
  * - The check: the task's `exec.check` script runs in a fresh container of the task's image, created with
- *   `--network none` (and refused if Docker reports any other network), with only the task's check/ and the patch
- *   mounted read-only. The work tree is not mounted. Artifacts come back by `docker cp`, minus anything not a regular
- *   file or directory.
+ *   `--network none` (refused if Docker reports any other network), no capabilities, no-new-privileges and a pids
+ *   limit, with only the task's check/ and the patch mounted read-only. Its output goes to a capped check.log;
+ *   artifacts come back as a `docker cp … -` tar stream checked entry by entry (tar-import.ts).
+ *
+ * The grader runs as the image's default user (root for SWE-Bench Pro) with every capability dropped: root still owns
+ * the image's work dir, so `git apply` and the tests need none back.
  */
-import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { GIT_HARDEN } from "../fixture.ts";
-import { removeContainer } from "./container.ts";
+import { CappedFile, DEFAULT_LIMITS, type DiskBudget, type GradeLimits } from "./budget.ts";
+import { confirmGone, dockerAsync, ownerId } from "./container.ts";
+import { importTar, type TarImport } from "./tar-import.ts";
 
 export const GRADE = { check: "/exp/check", input: "/exp/in", artifacts: "/exp/artifacts" } as const;
 export const PATCH_NAME = "diff.patch";
+/** Processes a grading or exec container may run at once. */
+export const PIDS_LIMIT = "2048";
+const LOCKED = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges"];
+
+const uniq = (kind: string) => `pi-evals-${kind}-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
 export interface GraderSpec {
 	image: string;
 	platform?: string;
-	/** The image's work dir; the script starts there. */
+	/** The image's work dir; the script starts there, and fails (exit 125) when it is missing. */
 	workdir?: string;
 	/** Host path of the task's check/ dir. */
 	checkDir: string;
@@ -36,16 +47,17 @@ export interface GraderSpec {
 export function graderCreateArgs(g: GraderSpec, name: string): string[] {
 	return [
 		"create", "--name", name,
-		"--label", "pi-evals-trial=1", "--label", "pi-evals-grade=1", "--label", `pi-evals-pid=${process.pid}`,
+		"--label", "pi-evals-trial=1", "--label", "pi-evals-grade=1", "--label", `pi-evals-owner=${ownerId()}`,
 		"--network", "none",
+		...LOCKED,
 		"--platform", g.platform ?? "linux/amd64",
-		"--memory", g.memory ?? "4g", "--pids-limit", "4096",
+		"--memory", g.memory ?? "4g", "--pids-limit", PIDS_LIMIT,
 		"-v", `${g.checkDir}:${GRADE.check}:ro`,
 		"-v", `${g.patchDir}:${GRADE.input}:ro`,
 		"-e", `EXP_CHECK_DIR=${GRADE.check}`, "-e", `EXP_PATCH=${GRADE.input}/${PATCH_NAME}`, "-e", `EXP_ARTIFACT_DIR=${GRADE.artifacts}`, "-e", `EXP_WORKDIR=${g.workdir ?? "/app"}`,
 		"--entrypoint", "bash",
 		g.image,
-		"-c", `mkdir -p ${GRADE.artifacts} && { cd -- "$1" 2>/dev/null || true; } && exec bash "${GRADE.check}/$2"`,
+		"-c", `mkdir -p ${GRADE.artifacts} && { cd -- "$1" || { echo "pi-evals: work dir $1 missing in the image" >&2; exit 125; }; } && exec bash "${GRADE.check}/$2"`,
 		"bash", g.workdir ?? "/app", g.script,
 	];
 }
@@ -65,36 +77,102 @@ export function keepPlainFiles(dir: string) {
 	}
 }
 
+export interface GradeResult {
+	exit: number | null;
+	ms: number;
+	refused?: string;
+	timedOut?: boolean;
+	logTruncated?: boolean;
+	artifacts?: TarImport;
+	/** The grading container Docker did not confirm removed. */
+	leftover?: string;
+}
+
 /** Run the check (or another script of check/) in a fresh, network-less container of the task's image. */
-export function runGrader(g: GraderSpec & { artifactDir: string; log: string; timeoutS: number; docker?: string; env?: NodeJS.ProcessEnv }): { exit: number | null; ms: number; refused?: string } {
+export async function runGrader(
+	g: GraderSpec & { artifactDir: string; log: string; timeoutS: number; docker?: string; env?: NodeJS.ProcessEnv; limits?: Partial<GradeLimits>; budget?: DiskBudget; confirmMs?: number },
+): Promise<GradeResult> {
 	const docker = g.docker ?? "docker";
-	const name = `pi-evals-grade-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+	const limits = { ...DEFAULT_LIMITS, ...g.limits };
+	const name = uniq("grade");
 	const started = Date.now();
-	const run = (args: string[], timeout = 120_000) => spawnSync(docker, args, { env: g.env, encoding: "utf8", timeout, maxBuffer: 1 << 26 });
-	const fd = openSync(g.log, "w");
-	const note = (s: string) => writeSync(fd, s);
+	const log = new CappedFile(g.log, limits.logBytes, g.budget);
+	const result: GradeResult = { exit: null, ms: 0 };
+	let ref = name;
 	try {
-		const c = run(graderCreateArgs(g, name));
+		const c = await dockerAsync(docker, graderCreateArgs(g, name), { env: g.env, timeoutMs: 300_000 });
 		if (c.status !== 0) {
-			note(`docker create failed: ${c.stderr}\n`);
-			return { exit: null, ms: Date.now() - started, refused: "create" };
+			log.write(`docker create failed: ${c.stderr}\n`);
+			result.refused = "create";
+			return result;
 		}
-		const net = run(["inspect", "-f", "{{.HostConfig.NetworkMode}}", name]).stdout?.trim();
+		ref = c.stdout.trim().split("\n").pop() || name;
+		const net = (await dockerAsync(docker, ["inspect", "-f", "{{.HostConfig.NetworkMode}}", ref], { env: g.env })).stdout.trim();
 		if (net !== "none") {
-			note(`refused: the grader container's network is ${net || "unknown"}, not none\n`);
-			return { exit: null, ms: Date.now() - started, refused: `network ${net || "unknown"}` };
+			log.write(`refused: the grader container's network is ${net || "unknown"}, not none\n`);
+			result.refused = `network ${net || "unknown"}`;
+			return result;
 		}
-		const r = spawnSync(docker, ["start", "-a", name], { env: g.env, stdio: ["ignore", fd, fd], timeout: g.timeoutS * 1000 });
-		if (r.error) note(`\n${r.error.message}\n`);
-		mkdirSync(g.artifactDir, { recursive: true });
-		run(["cp", `${name}:${GRADE.artifacts}/.`, g.artifactDir]);
-		keepPlainFiles(g.artifactDir);
-		note(`\nexit ${r.status}\n`);
-		return { exit: r.error ? null : r.status, ms: Date.now() - started };
+		const run = await new Promise<{ status: number | null; timedOut: boolean }>((resolve) => {
+			let child;
+			try {
+				child = spawn(docker, ["start", "-a", ref], { env: g.env, stdio: ["ignore", "pipe", "pipe"] });
+			} catch (error) {
+				log.write(`docker start: ${error instanceof Error ? error.message : String(error)}\n`);
+				resolve({ status: null, timedOut: false });
+				return;
+			}
+			let timedOut = false;
+			child.stdout.on("data", (d: Buffer) => log.write(d));
+			child.stderr.on("data", (d: Buffer) => log.write(d));
+			// `start -a` forwards signals and may not return on SIGTERM: stop the container by id, and kill the CLI.
+			const timer = setTimeout(() => {
+				timedOut = true;
+				void dockerAsync(docker, ["kill", ref], { env: g.env, timeoutMs: 30_000 });
+				child.kill("SIGKILL");
+			}, g.timeoutS * 1000);
+			child.on("error", () => {
+				clearTimeout(timer);
+				resolve({ status: null, timedOut });
+			});
+			child.on("close", (status) => {
+				clearTimeout(timer);
+				resolve({ status, timedOut });
+			});
+		});
+		result.timedOut = run.timedOut;
+		result.exit = run.timedOut ? null : run.status;
+		rmSync(g.artifactDir, { recursive: true, force: true });
+		result.artifacts = await importArtifacts(docker, ref, g.artifactDir, limits, g.budget, g.env);
+		if (result.artifacts.refused) log.write(`\n[pi-evals: artifacts stopped: ${result.artifacts.refused}]\n`);
+		log.write(`\n${run.timedOut ? `timed out after ${g.timeoutS} s\n` : ""}exit ${result.exit}\n`);
+		return result;
 	} finally {
-		removeContainer(name, docker, g.env);
-		closeSync(fd);
+		if (!(await confirmGone(ref, docker, g.env, g.confirmMs))) result.leftover = ref;
+		result.logTruncated = log.truncated;
+		log.close();
+		result.ms = Date.now() - started;
 	}
+}
+
+/** `docker cp <ref>:/exp/artifacts/. -` into `dest`, entry by entry, stopping the copy at the first refusal. */
+function importArtifacts(docker: string, ref: string, dest: string, limits: GradeLimits, budget: DiskBudget | undefined, env?: NodeJS.ProcessEnv): Promise<TarImport> {
+	return new Promise((resolve) => {
+		let child;
+		try {
+			child = spawn(docker, ["cp", `${ref}:${GRADE.artifacts}/.`, "-"], { env, stdio: ["ignore", "pipe", "ignore"] });
+		} catch {
+			resolve({ files: 0, bytes: 0, entries: 0, skipped: 0, refused: "docker cp did not start" });
+			return;
+		}
+		const timer = setTimeout(() => child.kill("SIGKILL"), 300_000);
+		child.on("error", () => {});
+		importTar(child.stdout, dest, { maxBytes: limits.artifactBytes, maxEntries: limits.artifactEntries, budget }).then((r) => {
+			clearTimeout(timer);
+			if (r.refused) child.kill("SIGKILL");
+			resolve(r);
+		});
+	});
 }
 
 const DIFF_SCRIPT = [
@@ -105,7 +183,9 @@ const DIFF_SCRIPT = [
 	"s=$(g status --porcelain --ignore-submodules=all | head -c 1 | wc -c)",
 	"h=$(g rev-parse HEAD 2>/dev/null || echo none)",
 	"g add -A",
-	`g diff --cached --binary "$1" > /out/${PATCH_NAME}`,
+	// At most the cap plus one byte reaches the host; the host refuses a patch over the cap.
+	`( g diff --cached --binary "$1"; echo $? > /tmp/rc ) | head -c "$2" > /out/${PATCH_NAME}`,
+	'rc=$(cat /tmp/rc); [ "$rc" = 0 ] || [ "$rc" = 141 ] || exit "$rc"',
 	`printf '{"status":%s,"head":"%s"}\\n' "$s" "$h" > /out/state.json`,
 ].join("\n");
 
@@ -116,34 +196,39 @@ export interface DiffSpec {
 	outDir: string;
 	fixtureHead: string;
 	name: string;
+	maxPatchBytes?: number;
 }
 
 export function diffDockerArgs(d: DiffSpec): string[] {
 	return [
 		"run", "--rm", "--name", d.name,
-		"--label", "pi-evals-trial=1", "--label", `pi-evals-pid=${process.pid}`,
-		"--network", "none", "--user", d.user, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+		"--label", "pi-evals-trial=1", "--label", `pi-evals-owner=${ownerId()}`,
+		"--network", "none", "--user", d.user, "--read-only", ...LOCKED, "--pids-limit", "256",
 		"--tmpfs", "/tmp:rw,size=256m",
 		"-e", "HOME=/tmp", "-e", "GIT_CONFIG_GLOBAL=/dev/null", "-e", "GIT_CONFIG_NOSYSTEM=1", "-e", "GIT_ATTR_NOSYSTEM=1",
 		"-v", `${d.workDir}:/work`, "-v", `${d.outDir}:/out`,
-		"--entrypoint", "bash", d.image, "-c", DIFF_SCRIPT, "bash", d.fixtureHead,
+		"--entrypoint", "bash", d.image, "-c", DIFF_SCRIPT, "bash", d.fixtureHead, String((d.maxPatchBytes ?? DEFAULT_LIMITS.patchBytes) + 1),
 	];
 }
 
 /** The trial's patch and whether it changed anything, from a container; the patch lands in `outDir/diff.patch`. */
-export function diffInContainer(d: Omit<DiffSpec, "name"> & { docker?: string; env?: NodeJS.ProcessEnv; timeoutS?: number }): { patch: string; dirty: boolean } | { error: string } {
+export async function diffInContainer(d: Omit<DiffSpec, "name"> & { docker?: string; env?: NodeJS.ProcessEnv; timeoutS?: number; budget?: DiskBudget; confirmMs?: number }): Promise<{ patch: string; dirty: boolean } | { error: string }> {
 	const docker = d.docker ?? "docker";
-	const name = `pi-evals-diff-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+	const name = uniq("diff");
+	const max = d.maxPatchBytes ?? DEFAULT_LIMITS.patchBytes;
 	mkdirSync(d.outDir, { recursive: true });
-	try {
-		const r = spawnSync(docker, diffDockerArgs({ ...d, name }), { env: d.env, encoding: "utf8", timeout: (d.timeoutS ?? 600) * 1000, maxBuffer: 1 << 24 });
-		if (r.status !== 0) return { error: `diff container exit ${r.status}: ${(r.stderr ?? "").trim().slice(-400)}` };
-		const patch = join(d.outDir, PATCH_NAME);
-		const state = join(d.outDir, "state.json");
-		for (const f of [patch, state]) if (!existsSync(f) || !lstatSync(f).isFile()) return { error: `diff container left no regular ${f}` };
+	let out: { patch: string; dirty: boolean } | { error: string };
+	const r = await dockerAsync(docker, diffDockerArgs({ ...d, name, maxPatchBytes: max }), { env: d.env, timeoutMs: (d.timeoutS ?? 600) * 1000 });
+	const patch = join(d.outDir, PATCH_NAME);
+	const state = join(d.outDir, "state.json");
+	if (r.status !== 0) out = { error: `diff container ${r.timedOut ? "timed out" : `exit ${r.status}`}: ${r.stderr.trim().slice(-400)}` };
+	else if (![patch, state].every((f) => existsSync(f) && lstatSync(f).isFile())) out = { error: "diff container left no regular patch" };
+	else if (statSync(patch).size > max) out = { error: `patch over the cap (${max} bytes)` };
+	else if (d.budget && d.budget.take(statSync(patch).size) < statSync(patch).size) out = { error: "run disk budget exhausted" };
+	else {
 		const s = JSON.parse(readFileSync(state, "utf8")) as { status: number; head: string };
-		return { patch, dirty: s.status > 0 || s.head !== d.fixtureHead };
-	} finally {
-		removeContainer(name, docker, d.env);
+		out = { patch, dirty: s.status > 0 || s.head !== d.fixtureHead };
 	}
+	if (!(await confirmGone(name, docker, d.env, d.confirmMs))) out = { error: "diff container not confirmed gone" };
+	return out;
 }
