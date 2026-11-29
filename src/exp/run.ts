@@ -20,7 +20,7 @@ import { type ModelProxy, piCredentials, type RealCredential, startModelProxy } 
 import { cleanEnv, gradeTrial, labEnv, runTrial, type TrialRecord, type TrialSandbox, trialDirOf } from "./trial.ts";
 
 /** Bumped when what a sandboxed trial can reach changes; recorded in run.json. */
-export const ISOLATION_REV = 5;
+export const ISOLATION_REV = 6;
 /** Lines each of proxy.jsonl and exec.jsonl keeps. */
 const LOG_LINES = 20_000;
 

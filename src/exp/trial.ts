@@ -57,6 +57,8 @@ export interface TrialOutcomeRaw {
 		limits?: { logTruncated?: boolean; artifacts?: string };
 		/** A trial the disk watcher stopped keeps only these sizes, not its raw agent and session data. */
 		disk?: { growth: number; sessionBytes?: number; agentBytes?: number };
+		/** What the host could not clean up of this trial (its raw data after a disk cap). */
+		cleanupError?: string;
 	};
 }
 
@@ -757,12 +759,19 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 		followedUp = s.followedUp;
 		sandboxRaw = s.sandbox;
 		// Over the disk watcher's limits: the raw agent and session data go, and only their sizes are kept.
-		if (s.diskOver && sandboxRaw.disk) {
+		// diskOver is set only with the runner confirmed gone: the owner's access comes back first (a trial can
+		// chmod 000 its dirs), then the delete; a delete that still fails is this trial's cleanup error.
+		if (s.diskOver && sandboxRaw.disk && sandboxRaw.stopped) {
+			for (const d of [sessionDir, agentDir]) reclaimTree(d);
 			sandboxRaw.disk.sessionBytes = (await measureTree(sessionDir, 1_000_000)).bytes;
 			sandboxRaw.disk.agentBytes = (await measureTree(agentDir, 1_000_000)).bytes;
 			for (const d of [sessionDir, agentDir]) {
-				rmSync(d, { recursive: true, force: true });
-				mkdirSync(d);
+				try {
+					rmSync(d, { recursive: true, force: true });
+					mkdirSync(d);
+				} catch (error) {
+					sandboxRaw.cleanupError ??= `${basename(d)}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 300);
+				}
 			}
 		}
 	} else if (suite.dispatch) {
@@ -850,6 +859,8 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 			if (c.artifacts?.refused || c.logTruncated) sandboxRaw.limits = { ...(c.logTruncated ? { logTruncated: true } : {}), ...(c.artifacts?.refused ? { artifacts: c.artifacts.refused } : {}) };
 		}
 		if (sandboxRaw && !sandboxRaw.error && spec.sandbox.budget?.exhausted) sandboxRaw.error = "run disk budget exhausted";
+		// The run may have stopped while the check or its artifacts ran: such a trial is not published as valid.
+		if (sandboxRaw && !sandboxRaw.error && stopReason(spec.sandbox.stop)) sandboxRaw.error = stopReason(spec.sandbox.stop);
 	} else if (task.kind !== "should_not") {
 		const env = cleanEnv(task.home === "work" ? { HOME: workDir } : {});
 		const c = runCheck(task, workDir, env, trialDir);
@@ -860,14 +871,15 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 	writeFileSync(join(trialDir, "outcome.json"), `${JSON.stringify(raw, null, 2)}\n`);
 	writeFileSync(join(trialDir, "timing.json"), `${JSON.stringify({ startedAt: raw.startedAt, endedAt: raw.endedAt, wallMs: raw.wallMs, checkMs: raw.checkMs }, null, 2)}\n`);
 	const record = gradeTrial({ suite, task, arm, n, trialDir, workDir });
-	// A runner Docker did not confirm gone may still write its mounts: its box is left for the later cleanup.
+	// A runner Docker did not confirm gone may still use its mounts: its box and agent dir (with the dummy auth.json)
+	// are left for the later cleanup.
 	if (!spec.sandbox || sandboxRaw?.stopped) {
 		try {
 			rmSync(box, { recursive: true, force: true });
 		} catch {}
+		try {
+			rmSync(join(agentDir, "auth.json"), { force: true });
+		} catch {}
 	}
-	try {
-		rmSync(join(agentDir, "auth.json"), { force: true });
-	} catch {}
 	return record;
 }

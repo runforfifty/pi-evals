@@ -164,6 +164,8 @@ export function importTar(stream: Readable, dest: string, limits: { maxBytes: nu
 		};
 		stream.on("data", onData);
 		stream.on("error", () => finish("stream error"));
+		// Destroyed before its end (the run stopped, the copy was killed): incomplete.
+		stream.on("close", () => finish("stream closed before the tar's end"));
 		// Only the end blocks finish an import: a stream that stops before them is incomplete, wherever it stops.
 		stream.on("end", () => finish(state.kind === "data" && state.left > 0 ? "truncated tar" : "tar ended without its end blocks"));
 	});

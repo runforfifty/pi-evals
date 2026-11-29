@@ -208,3 +208,59 @@ test("ISO-23: with the runner not confirmed stopped, no final measure and no del
 	const raw = JSON.parse(readFileSync(join(trialDir, "outcome.json"), "utf8"));
 	assert.equal(raw.sandbox.disk, undefined, "a final measure ran on an unconfirmed runner");
 });
+
+// --- Seventh review: ISO-25, ISO-26, ISO-23 ----------------------------------------------------------------------
+
+test("ISO-25: an over-cap trial with an unlistable, non-empty dir is cleaned after reclaim, without throwing", async () => {
+	const { s, fixture } = suite();
+	const fill = `printf '%s' "$*" | grep -q /exp/session || exit 0; for x in "$@"; do case "$x" in *:/work) head -c 3000000 /dev/zero > "\${x%%:/work}/big.bin";; *:/exp/session) d="\${x%%:/exp/session}"; mkdir -p "$d/locked"; echo x > "$d/locked/f"; chmod 000 "$d/locked";; *:/exp/agent) a="\${x%%:/exp/agent}"; mkdir -p "$a/locked"; echo x > "$a/locked/f"; chmod 000 "$a/locked";; esac; done; exit 0`;
+	const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { onRun: fill, quick: true });
+	const runDir = mkdtempSync(join(tempRoot, "run-"));
+	const r = await runTrial({ tmpRoot: tempRoot, suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir, fixture, sandbox: fakeSandbox(d.bin, { limits: { trialDiskBytes: 1_000_000, diskPollMs: 600_000 } }) });
+	assert.match(r.invalid ?? "", /disk cap/);
+	const trialDir = join(runDir, "trials", "t1", "bare", "1");
+	assert.deepEqual(readdirSync(join(trialDir, "session")), []);
+	assert.deepEqual(readdirSync(join(trialDir, "agent")), []);
+});
+
+test("ISO-26: the stop signal reaches the grader's docker create", async () => {
+	const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { createSleep: 3 });
+	const dir = mkdtempSync(join(tempRoot, "g-"));
+	const c = new AbortController();
+	setTimeout(() => c.abort("low"), 300);
+	const t0 = Date.now();
+	const r = await runGrader({ image: "img", checkDir: dir, script: "grade.sh", patchDir: dir, artifactDir: join(dir, "art"), log: join(dir, "check.log"), timeoutS: 30, docker: d.bin, confirmMs: 1000, signal: c.signal } as never);
+	assert.ok(Date.now() - t0 < 2500, `create ran on (${Date.now() - t0} ms)`);
+	assert.match((r as { refused?: string }).refused ?? "", /run stopped/);
+	assert.ok(!d.calls().some((x) => x.startsWith("start ")), "the check started after the stop");
+});
+
+test("ISO-26: a stop during artifact import stops it, and the trial is not published as valid", async () => {
+	const { s, fixture } = suite();
+	// The diff container writes an empty patch and its state into /out; the runner does nothing; cp is slow.
+	const diff = `for x in "$@"; do case "$x" in *:/out) o="\${x%%:/out}"; : > "$o/diff.patch"; printf '{"status":0,"head":"none"}\\n' > "$o/state.json";; esac; done; exit 0`;
+	const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { quick: true, onRun: diff, cpSleep: 4 });
+	const c = new AbortController();
+	const up = setInterval(() => {
+		if (d.calls().some((x) => x.startsWith("cp "))) {
+			clearInterval(up);
+			c.abort("Docker storage free space below the floor (x)");
+		}
+	}, 50);
+	const t0 = Date.now();
+	const r = await runTrial({ tmpRoot: tempRoot, suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir: mkdtempSync(join(tempRoot, "run-")), fixture, sandbox: fakeSandbox(d.bin, { stop: c.signal, limits: { diskPollMs: 600_000 } }) });
+	clearInterval(up);
+	assert.ok(d.calls().some((x) => x.startsWith("cp ")), `the grader never imported artifacts: ${r.invalid}`);
+	assert.ok(Date.now() - t0 < 6000, `the import ran on (${Date.now() - t0} ms)`);
+	assert.equal(r.valid, false);
+	assert.match(r.invalid ?? "", /run stopped/);
+});
+
+test("ISO-23: with the runner not confirmed stopped, its agent dir keeps auth.json for the later cleanup", async () => {
+	const { s, fixture } = suite();
+	const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { quick: true, stuckAll: true });
+	const runDir = mkdtempSync(join(tempRoot, "run-"));
+	const r = await runTrial({ tmpRoot: tempRoot, suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir, fixture, sandbox: fakeSandbox(d.bin, { limits: { diskPollMs: 600_000 } }) });
+	assert.match(r.invalid ?? "", /runner not confirmed stopped/);
+	assert.ok(existsSync(join(runDir, "trials", "t1", "bare", "1", "agent", "auth.json")), "the agent dir of a runner that may still run was touched");
+});

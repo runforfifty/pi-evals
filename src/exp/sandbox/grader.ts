@@ -153,7 +153,14 @@ export async function runGrader(
 			result.refused = before;
 			return result;
 		}
-		const c = await dockerAsync(docker, graderCreateArgs(g, name), { env: g.env, timeoutMs: 300_000 });
+		// The stop kills a slow create; whatever the daemon still made is removed by name in the finally.
+		const c = await dockerAsync(docker, graderCreateArgs(g, name), { env: g.env, timeoutMs: 300_000, signal: g.signal });
+		const stoppedCreate = stopReason(g.signal);
+		if (stoppedCreate) {
+			log.write(`[pi-evals: ${stoppedCreate}]\n`);
+			result.refused = stoppedCreate;
+			return result;
+		}
 		if (c.status !== 0) {
 			log.write(`docker create failed: ${c.stderr}\n`);
 			result.refused = "create";
@@ -253,7 +260,7 @@ export async function runGrader(
 		result.exit = run.timedOut || result.refused ? null : run.status;
 		rmSync(g.artifactDir, { recursive: true, force: true });
 		if (result.refused) return result;
-		result.artifacts = await importArtifacts(docker, ref, g.artifactDir, limits, g.budget, g.env);
+		result.artifacts = await importArtifacts(docker, ref, g.artifactDir, limits, g.budget, g.env, g.signal);
 		if (result.artifacts.refused) log.write(`\n[pi-evals: artifacts stopped: ${result.artifacts.refused}]\n`);
 		log.write(`\n${run.timedOut ? `timed out after ${g.timeoutS} s\n` : ""}exit ${result.exit}\n`);
 		return result;
@@ -269,7 +276,9 @@ export async function runGrader(
  * `docker cp <ref>:/exp/artifacts/. -` into `dest`, entry by entry, stopping the copy at the first refusal. The import
  * counts only with the tar's end blocks and docker cp's exit 0; a refused import leaves no artifacts at all.
  */
-async function importArtifacts(docker: string, ref: string, dest: string, limits: GradeLimits, budget: DiskBudget | undefined, env?: NodeJS.ProcessEnv): Promise<TarImport> {
+async function importArtifacts(docker: string, ref: string, dest: string, limits: GradeLimits, budget: DiskBudget | undefined, env?: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<TarImport> {
+	const before = stopReason(signal);
+	if (before) return { files: 0, bytes: 0, entries: 0, skipped: 0, refused: before };
 	let child: ReturnType<typeof spawn>;
 	try {
 		child = spawn(docker, ["cp", `${ref}:${GRADE.artifacts}/.`, "-"], { env, stdio: ["ignore", "pipe", "ignore"] });
@@ -278,14 +287,24 @@ async function importArtifacts(docker: string, ref: string, dest: string, limits
 	}
 	const exited = new Promise<number | null>((resolve) => {
 		child.on("error", () => resolve(null));
-		child.on("close", (code) => resolve(code));
+		// exit, not close: a helper still holding the pipe must not hold the import.
+		child.on("exit", (code) => resolve(code));
 	});
 	const timer = setTimeout(() => child.kill("SIGKILL"), 300_000);
+	// The run's stop ends the copy: the CLI is killed, its stream ends early, and the import is refused.
+	const onStop = () => {
+		child.kill("SIGKILL");
+		child.stdout?.destroy();
+	};
+	signal?.addEventListener("abort", onStop, { once: true });
 	const r = await importTar(child.stdout as NonNullable<typeof child.stdout>, dest, { maxBytes: limits.artifactBytes, maxEntries: limits.artifactEntries, budget });
 	if (r.refused) child.kill("SIGKILL");
 	const code = await exited;
 	clearTimeout(timer);
-	if (!r.refused && code !== 0) r.refused = `docker cp exit ${code}`;
+	signal?.removeEventListener("abort", onStop);
+	const stopped = stopReason(signal);
+	if (stopped) r.refused = stopped;
+	else if (!r.refused && code !== 0) r.refused = `docker cp exit ${code}`;
 	if (r.refused) rmSync(dest, { recursive: true, force: true });
 	return r;
 }

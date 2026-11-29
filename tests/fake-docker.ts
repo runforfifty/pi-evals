@@ -25,6 +25,9 @@ export interface FakeDockerOptions {
 	stuckAll?: boolean;
 	/** `inspect --size -f {{.SizeRw}}` answer (bytes in the writable layer). */
 	sizeRw?: number;
+	/** Seconds `create` and `cp` take before they answer. */
+	createSleep?: number;
+	cpSleep?: number;
 	/** Seconds `inspect --size` takes before it answers. */
 	sizeSleep?: number;
 	/** `run` with `--storage-opt` fails (overlay2 not on xfs with pquota). */
@@ -83,12 +86,14 @@ case "$1" in
     if [ "$label" = pi-evals-owner ]; then cat "$S/owners.txt"; exit 0; fi
     for f in "$S"/args-*; do [ -f "$f" ] && grep -q -- "--label $label" "$f" && basename "$f" | sed 's/^args-//'; done; exit 0 ;;
   create)
+    sleep ${o.createSleep ?? 0}
     id="g$RANDOM$RANDOM"; touch "$S/created-$id"; printf '%s\\n' "$*" > "$S/args-$id"; echo "$id"; exit 0 ;;
   start)
     sleep ${o.startSleep ?? 0}
     [ -f "$S/start-output" ] && cat "$S/start-output"
     exit ${o.startExit ?? 0} ;;
   cp)
+    sleep ${o.cpSleep ?? 0}
     if [ "\${@: -1}" = - ] && [ -f "$S/artifacts.tar" ]; then cat "$S/artifacts.tar"; fi
     exit ${o.cpExit ?? 0} ;;
   logs) echo "relay ready"; exit 0 ;;
