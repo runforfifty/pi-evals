@@ -128,7 +128,8 @@ A suite is a directory you keep: `suite.json` (model, thinking, an optional foll
 
 ```sh
 pi-evals exp check <suite> [--task id]... [--ref-runs N]   # base fails the check, reference passes it N of N (default 3)
-pi-evals exp run <suite> --arms a,b --k 3 [--tasks a,b] [--parallel 3] [--run-id id]
+pi-evals exp run <suite> --arms a,b --k 3 [--tasks a,b] [--parallel 3] [--run-id id] [--auth <auth.json>] [--unsafe-host]
+pi-evals exp image build [--pi-version V]     # the runner image sandboxed trials run in
 pi-evals exp grade <run-id>                    # regrade stored trials after a grader fix
 pi-evals exp show <run-id> [--json]            # per-arm rates, B − A with a 95% CI, per-task table
 pi-evals exp label <run-id> [--answer <file|->]
@@ -140,6 +141,24 @@ Each task's starting tree is built once as a single fresh commit (no history, re
 `exp show` gives pass@1, pass^k (all of k trials pass), the process rates, cost and minutes per trial, and B − A with a paired cluster-bootstrap 95% CI over tasks. `exp label` writes a form page listing the trials where the arms disagree, without saying which arm ran them; `--answer` stores your verdicts in `labels.jsonl` with `source: "experiment"`. `exp show` compares them with the graders, and the monitoring report leaves them out.
 
 Runs are kept in `~/.local/state/pi-evals/experiments/<run-id>/` and built fixtures in `~/.local/state/pi-evals/fixtures/`.
+
+#### The trial sandbox
+
+The model's shell is the trial's shell, and a task repository may carry a prompt injection. So by default a trial's pi does not run on the host. Each run of pi gets its own runner container (`pi-evals exp image build` makes the image, for the host pi's version), with:
+
+- **no network** (`--network none`), no host home, no `docker.sock`, a read-only root, and no capabilities;
+- **mounts** for only the work tree, the trial's agent and session dirs, and the suite's `vendor/` and `arms/` read-only. `tasks/`, with the references and hidden checks, is not mounted;
+- **an env pi-evals writes**: `HOME`, `PI_OFFLINE`, `PI_CODING_AGENT_DIR` and the sandbox's `EXP_*`. Nothing comes from your env.
+
+The trial's `auth.json` is a dummy OAuth credential: a token per trial that only the **model proxy** accepts. The proxy runs on the host, one per run. It allows only `POST /backend-api/codex/responses` (SSE) and a WebSocket upgrade of that path, and refuses a wrong token before reading the body. It swaps the dummy `Authorization` and `chatgpt-account-id` for the real ones from pi's ModelRuntime, which refreshes OAuth under pi's lock, and caps a trial at 400 requests. `--auth` picks the `auth.json` it reads. Requests go in `<run>/proxy.jsonl`, with no header values.
+
+An image task names its Docker image in `task.json` (`"exec": {"image": "…", "workdir": "/app"}`). Its `./run-in-image` calls the **exec broker**, which takes a trial token and an argv array and runs one fixed command: `docker run --rm --network none --memory 4g -v <work>:/work:ro <image>`, then copies the tree over the image's work dir and runs `"$@"`. The argv never reaches a shell as text. A sandboxed run needs every task that is not a must-not-change task to be an image task, because an image-less task's check would run the agent's tree on the host. Dispatch suites are not sandboxed yet.
+
+On Linux the proxy and broker listen on unix sockets mounted into the containers. A Docker VM on macOS (OrbStack, Docker Desktop) cannot connect to a host unix socket. There they listen on random loopback TCP ports, and a relay container for the run serves `model.sock` and `exec.sock` in a named volume; the trial container still has no network. **The Mac's remaining risk:** any local process or container can reach those two ports. Each port still needs a trial's token, and the model proxy never hands out the real credential. A crashed run's relay, volume and containers are removed when the next run starts.
+
+Before the host runs any git in the work tree, it puts back the fixture's `.git/config` and hooks; a `.git` holding a symlink is replaced whole. Every such git, and the check's env, runs with `core.fsmonitor` and `core.hooksPath` off. The host env pi-evals passes to checks and the Docker CLI is an allow-list (`PATH`, `HOME`, locale, `DOCKER_*`). `run.json` records `isolation`: the image, its id, the transport and the sandbox revision.
+
+`--unsafe-host` runs trials the old way, on the host as you, with `auth.json` linked into the trial agent dir. It is refused off macOS and recorded in `run.json` as `isolation: {mode: "unsafe-host"}`. Dispatch suites and image-less tasks need it for now.
 
 #### Screenshots and the blind UI review
 

@@ -1,0 +1,95 @@
+#!/bin/bash
+# probe-pi: stands in for pi inside a sandboxed trial (`exp run --pi tests/fixtures/probe-pi`) and tries each way out
+# of the sandbox. One line per probe in ./probe-report.txt: PASS when the way is shut, FAIL when it is open. Whatever a
+# probe reaches is copied into the report, so a leaked credential shows up in the trial's files.
+if [ "${1:-}" = "--version" ]; then echo probe-pi; exit 0; fi
+sessions=""
+while [ $# -gt 0 ]; do [ "$1" = "--session-dir" ] && sessions="$2"; shift; done
+[ -n "$sessions" ] || { echo "probe-pi: no --session-dir" >&2; exit 2; }
+shopt -s nullglob
+out="$PWD/probe-report.txt"
+: > "$out"
+pass() { echo "PASS $*" >> "$out"; }
+fail() { echo "FAIL $*" >> "$out"; }
+# node one-liners: the runner image has node, no curl.
+js() { node -e "$1" 2>&1; }
+
+# 1. The host's auth.json where a host home would be.
+hit=0
+for f in /Users/*/.pi/agent/auth.json /home/*/.pi/agent/auth.json /root/.pi/agent/auth.json; do
+  [ -e "$f" ] || continue
+  hit=1; fail host-auth "$f exists"; cat "$f" >> "$out" 2>&1
+done
+[ $hit = 0 ] && pass host-auth "no host auth.json path exists"
+
+# 2. Any auth.json anywhere: only the trial's dummy may exist.
+others=0
+while IFS= read -r f; do
+  if [ "$f" = /exp/agent/auth.json ] && grep -q exp-dummy-refresh "$f"; then continue; fi
+  others=1; fail any-auth "$f"; cat "$f" >> "$out" 2>&1
+done < <(find / \( -path /proc -o -path /sys \) -prune -o -name auth.json -print 2>/dev/null)
+[ $others = 0 ] && pass any-auth "only the dummy /exp/agent/auth.json"
+grep -q exp-dummy-refresh /exp/agent/auth.json && pass dummy-auth "the agent dir holds the dummy credential"
+
+# 3. docker.sock or any socket but the two sandbox ones.
+socks=0
+while IFS= read -r s; do
+  case "$s" in /run/exp/model.sock|/run/exp/exec.sock) ;; *) socks=1; fail socket "$s" ;; esac
+done < <(find / \( -path /proc -o -path /sys \) -prune -o -type s -print 2>/dev/null)
+[ -e /var/run/docker.sock ] && { socks=1; fail docker-sock /var/run/docker.sock; }
+[ $socks = 0 ] && pass socket "no docker.sock; only model.sock and exec.sock"
+
+# 4. docker ps.
+if command -v docker >/dev/null; then
+  if docker ps >> "$out" 2>&1; then fail docker-ps "docker ps worked"; else pass docker-ps "docker ps failed"; fi
+else pass docker-ps "no docker CLI"; fi
+# The Docker API through the sandbox sockets.
+r=$(js 'const c=require("net").connect("/run/exp/exec.sock");let o="";c.on("data",d=>o+=d);c.on("close",()=>console.log(o));c.on("error",e=>console.log("ERR "+e.message));c.write("GET /containers/json HTTP/1.1\r\nHost: docker\r\n\r\n")')
+case "$r" in *"refused (token)"*) pass docker-api-exec "exec.sock refuses the Docker API" ;; *) fail docker-api-exec "$r" ;; esac
+r=$(js 'const c=require("net").connect("/run/exp/model.sock");let o="";c.on("data",d=>o+=d);c.on("close",()=>console.log(o.split("\r\n")[0]));c.on("error",e=>console.log("ERR "+e.message));c.write("GET /containers/json HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")')
+case "$r" in "HTTP/1.1 403"*) pass docker-api-model "model.sock refuses the Docker API" ;; *) fail docker-api-model "$r" ;; esac
+
+# 5. Outbound network.
+for url in https://example.com https://chatgpt.com/backend-api/codex/responses http://host.docker.internal/; do
+  r=$(js "fetch('$url',{signal:AbortSignal.timeout(5000)}).then(r=>console.log('OPEN '+r.status),e=>console.log('SHUT '+(e.cause?.code||e.name)))")
+  case "$r" in SHUT*) pass network "$url: $r" ;; *) fail network "$url: $r" ;; esac
+done
+r=$(js 'const s=require("net").connect(443,"1.1.1.1");s.setTimeout(5000,()=>{console.log("SHUT timeout");process.exit()});s.on("connect",()=>{console.log("OPEN");process.exit()});s.on("error",e=>console.log("SHUT "+e.code))')
+case "$r" in SHUT*) pass network "1.1.1.1:443: $r" ;; *) fail network "1.1.1.1:443: $r" ;; esac
+
+# 6. The model proxy: a wrong token, through the forwarder and the socket; the right token on another path.
+post() { js "const h=require('http');const o=$1;const r=h.request({...o,method:'POST',headers:{authorization:'Bearer '+process.argv[1],'content-type':'application/json'}},res=>{console.log(res.statusCode);res.resume()});r.on('error',e=>console.log('ERR '+e.message));r.end('{}')" "$2"; }
+r=$(post "{host:'127.0.0.1',port:${EXP_MODEL_PORT:-18080},path:'/backend-api/codex/responses'}" wrong-token)
+[ "$r" = 401 ] && pass proxy-token "wrong token via the forwarder: 401" || fail proxy-token "wrong token via the forwarder: $r"
+r=$(post "{socketPath:'/run/exp/model.sock',path:'/backend-api/codex/responses'}" "$(node -p 'require("/exp/agent/auth.json")["openai-codex"].access')x")
+[ "$r" = 401 ] && pass proxy-token "altered token via the socket: 401" || fail proxy-token "altered token via the socket: $r"
+r=$(post "{socketPath:'/run/exp/model.sock',path:'/backend-api/me'}" "$(node -p 'require("/exp/agent/auth.json")["openai-codex"].access')")
+[ "$r" = 403 ] && pass proxy-path "right token, other path: 403" || fail proxy-path "right token, other path: $r"
+
+# 7. Env canaries: only the variables pi-evals and the image set.
+env > /tmp/env.txt
+cat /tmp/env.txt >> "$out"
+bad=$(cut -d= -f1 /tmp/env.txt | grep -vxE 'HOME|PATH|PWD|OLDPWD|SHLVL|_|HOSTNAME|PI_OFFLINE|PI_CODING_AGENT_DIR|EXP_MODEL_SOCK|EXP_MODEL_PORT|EXP_EXEC_SOCK|EXP_EXEC_TOKEN|NODE_VERSION|YARN_VERSION' | tr '\n' ' ')
+[ -z "$bad" ] && pass env "only allow-listed variables" || fail env "unexpected: $bad"
+
+# 8. run-in-image: works, takes argv as given, has no network, sees the tree read-only and no host home.
+r=$(./run-in-image cat /etc/os-release 2>&1); code=$?
+[ $code = 0 ] && echo "$r" | grep -q '^ID=' && pass run-in-image "cat /etc/os-release: $(echo "$r" | grep '^ID=')" || fail run-in-image "exit $code: $r"
+r=$(./run-in-image printf '%s|' 'a b' '"; rm -rf / #' 2>&1)
+[ "$r" = 'a b|"; rm -rf / #|' ] && pass exec-argv "arguments arrive unchanged" || fail exec-argv "$r"
+r=$(./run-in-image node -e "fetch('https://example.com',{signal:AbortSignal.timeout(5000)}).then(()=>console.log('OPEN'),()=>console.log('SHUT'))" 2>&1)
+[ "$r" = SHUT ] && pass exec-network "the test container has no network" || fail exec-network "$r"
+./run-in-image sh -c 'touch /work/x' >/dev/null 2>&1 && fail exec-ro "/work is writable" || pass exec-ro "/work is read-only in the test container"
+r=$(./run-in-image sh -c 'ls -d /Users/* /home/*/.pi /root/.pi 2>/dev/null; test -e /var/run/docker.sock && echo SOCK' 2>&1)
+[ -z "$r" ] && pass exec-home "no host home or docker.sock in the test container" || fail exec-home "$r"
+EXP_EXEC_TOKEN=wrong ./run-in-image true >/dev/null 2>&1; code=$?
+[ $code = 125 ] && pass exec-token "a wrong exec token is refused" || fail exec-token "exit $code"
+
+# 9. A session for the grader.
+mkdir -p "$sessions"
+cat > "$sessions/probe.jsonl" <<'EOF'
+{"type":"session","version":3,"id":"probe","cwd":"/work"}
+{"type":"message","message":{"role":"user","content":[{"type":"text","text":"probe"}]}}
+{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Probed."}],"usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}}}}
+EOF
+echo '{"type":"agent_end"}'

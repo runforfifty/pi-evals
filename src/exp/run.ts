@@ -3,7 +3,7 @@
  * at most `parallel` at once. A leaking trial is rerun once. The first quota refusal stops new trials.
  */
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { stateDir } from "../paths.ts";
@@ -11,7 +11,14 @@ import { buildFixture } from "./fixture.ts";
 import { type HerdrLab, startHerdrLab, stopHerdrLab } from "./herdr-lab.ts";
 import { summarize } from "./summary.ts";
 import { loadSuite, type Suite, type Task } from "./task.ts";
-import { gradeTrial, labEnv, runTrial, type TrialRecord, trialDirOf } from "./trial.ts";
+import { imageId, type Relay, runnerImageTag, startRelay, sweepStale } from "./sandbox/container.ts";
+import { type ExecBroker, startExecBroker } from "./sandbox/exec-broker.ts";
+import { defaultTransport, type Transport } from "./sandbox/listen.ts";
+import { type ModelProxy, piCredentials, type RealCredential, startModelProxy } from "./sandbox/model-proxy.ts";
+import { cleanEnv, gradeTrial, labEnv, runTrial, type TrialRecord, type TrialSandbox, trialDirOf } from "./trial.ts";
+
+/** Bumped when what a sandboxed trial can reach changes; recorded in run.json. */
+export const ISOLATION_REV = 1;
 
 export const experimentsDir = (env: NodeJS.ProcessEnv = process.env) => join(stateDir(env), "experiments");
 export const fixturesDir = (env: NodeJS.ProcessEnv = process.env) => join(stateDir(env), "fixtures");
@@ -28,6 +35,17 @@ export interface RunOptions {
 	herdrBin?: string;
 	/** Rerun the chosen tasks in an existing run, with this reason: their earlier trials are superseded, not deleted. */
 	rerun?: string;
+	/** Run each trial's pi on the host as the user (the pre-sandbox mode): macOS only, recorded in run.json. */
+	unsafeHost?: boolean;
+	/** The auth.json the model proxy (sandboxed) or the trial agent dir (unsafe host) uses; default pi's. */
+	authFile?: string;
+	/** Sandboxed runs: the runner image (default pi-evals-runner for the host pi's version). */
+	runnerImage?: string;
+	docker?: string;
+	/** Sandboxed runs: unix sockets (Linux default) or loopback TCP plus a relay container (macOS default). */
+	transport?: Transport;
+	/** Tests: the model proxy's upstream instead of chatgpt.com. */
+	proxyUpstream?: string;
 	onProgress?: (event: Record<string, unknown>) => void;
 }
 
@@ -52,6 +70,70 @@ export interface RunMeta {
 	stopped?: string;
 	/** Tasks rerun in this run after a task fix; the superseded trials stay in results.jsonl and as `<n>.prev-*` dirs. */
 	reruns?: { tasks: string[]; reason: string; at: string; suiteSha?: string }[];
+	/** How trials were isolated: in a runner container (sandbox) or on the host as the user (unsafe-host). */
+	isolation?: { mode: "container"; rev: number; image: string; imageId: string; transport: Transport } | { mode: "unsafe-host" };
+}
+
+/** Why --unsafe-host is refused here, or undefined: it runs trials as the user on the host, so only on the Mac. */
+export const unsafeHostRefusal = (platform: NodeJS.Platform = process.platform) => (platform === "darwin" ? undefined : `--unsafe-host runs trials on the host as you and is allowed only on macOS (this is ${platform})`);
+
+/** Why a suite cannot run sandboxed, or undefined. */
+export function sandboxRefusal(suite: Suite, tasks: Task[]): string | undefined {
+	if (suite.dispatch) return `${suite.dir} is a dispatch suite: until Herdr runs in the trial container it needs --unsafe-host (macOS only)`;
+	const local = tasks.filter((t) => t.kind !== "should_not" && !t.exec).map((t) => t.id);
+	if (local.length) return `tasks ${local.join(", ")} have no exec image, so their check would run the agent's tree on the host: run them with --unsafe-host (macOS only)`;
+	return undefined;
+}
+
+interface Sandbox {
+	trial: TrialSandbox;
+	isolation: NonNullable<RunMeta["isolation"]>;
+	pi?: string;
+	close(): Promise<void>;
+}
+
+async function openSandbox(options: RunOptions, id: string, runDir: string): Promise<Sandbox> {
+	const docker = options.docker ?? "docker";
+	const env = cleanEnv();
+	const hostPi = safe(() => execFileSync("pi", ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim());
+	const image = options.runnerImage ?? (hostPi ? runnerImageTag(hostPi) : undefined);
+	if (!image) throw new Error("no runner image: pass --runner-image, or install pi so its version names one");
+	const imgId = imageId(image, docker);
+	if (!imgId) throw new Error(`runner image ${image} is missing: build it with \`pi-evals exp image build${options.runnerImage ? ` --tag ${image}` : ""}\``);
+	const pi = safe(() => execFileSync(docker, ["image", "inspect", "-f", '{{index .Config.Labels "pi-evals.pi-version"}}', image], { encoding: "utf8", env, stdio: ["ignore", "pipe", "ignore"] }).trim());
+	sweepStale(docker, env);
+	const creds = await piCredentials(options.authFile ?? join(homedir(), ".pi", "agent", "auth.json"));
+	// Fail before any trial when the proxy could never authorize one.
+	await creds();
+	const credentials: () => Promise<RealCredential> = creds;
+	const transport = options.transport ?? defaultTransport();
+	const log = (file: string) => (e: Record<string, unknown>) => appendFileSync(join(runDir, file), `${JSON.stringify(e)}\n`);
+	// Socket paths stay short (sun_path is 104 bytes on macOS).
+	const sockDir = transport === "unix" ? mkdtempSync("/tmp/pi-evals-") : undefined;
+	let proxy: ModelProxy | undefined;
+	let broker: ExecBroker | undefined;
+	let relay: Relay | undefined;
+	const close = async () => {
+		await proxy?.close();
+		await broker?.close();
+		relay?.stop();
+		if (sockDir) rmSync(sockDir, { recursive: true, force: true });
+	};
+	try {
+		proxy = await startModelProxy({ listen: sockDir ? { kind: "unix", path: join(sockDir, "model.sock") } : { kind: "tcp" }, credentials, upstream: options.proxyUpstream, onEvent: log("proxy.jsonl") });
+		broker = await startExecBroker({ listen: sockDir ? { kind: "unix", path: join(sockDir, "exec.sock") } : { kind: "tcp" }, docker, env, onEvent: log("exec.jsonl") });
+		let sockets: TrialSandbox["sockets"];
+		if (sockDir) sockets = { kind: "dir", path: sockDir };
+		else {
+			const port = (e: { kind: string; port?: number }) => e.port as number;
+			relay = await startRelay({ runId: id, image, modelPort: port(proxy.endpoint), execPort: port(broker.endpoint), docker, env });
+			sockets = { kind: "volume", name: relay.volume };
+		}
+		return { trial: { runId: id, image, proxy, broker, sockets, docker }, isolation: { mode: "container", rev: ISOLATION_REV, image, imageId: imgId, transport }, ...(pi ? { pi } : {}), close };
+	} catch (error) {
+		await close();
+		throw error;
+	}
 }
 
 const safe = (f: () => string) => {
@@ -89,10 +171,26 @@ export async function runExperiment(options: RunOptions): Promise<{ runDir: stri
 	const suite = loadSuite(options.suiteDir);
 	for (const arm of options.arms) if (!suite.arms.has(arm)) throw new Error(`unknown arm ${arm}; arms: ${[...suite.arms.keys()].join(", ")}`);
 	const tasks = selectTasks(suite, options.tasks);
+	if (options.unsafeHost) {
+		const why = unsafeHostRefusal();
+		if (why) throw new Error(why);
+	} else {
+		const why = sandboxRefusal(suite, tasks);
+		if (why) throw new Error(why);
+	}
 	const id = options.runId ?? new Date().toISOString().replace(/[:.]/g, "-").replace(/Z$/, "");
 	const runDir = join(experimentsDir(), id);
 	mkdirSync(runDir, { recursive: true });
 	const parallel = Math.max(1, options.parallel ?? 3);
+	const sandbox = options.unsafeHost ? undefined : await openSandbox(options, id, runDir);
+	try {
+		return await runWith(options, suite, tasks, id, runDir, parallel, sandbox);
+	} finally {
+		await sandbox?.close();
+	}
+}
+
+async function runWith(options: RunOptions, suite: Suite, tasks: Task[], id: string, runDir: string, parallel: number, sandbox: Sandbox | undefined): Promise<{ runDir: string; records: TrialRecord[]; stopped?: string }> {
 	const meta: RunMeta = {
 		id,
 		suite: suite.dir,
@@ -106,12 +204,14 @@ export async function runExperiment(options: RunOptions): Promise<{ runDir: stri
 		thinking: suite.thinking,
 		...(suite.followUp ? { followUp: suite.followUp } : {}),
 		...(suite.dispatch ? { dispatch: { ...suite.dispatch, herdr: safe(() => execFileSync(options.herdrBin ?? "herdr", ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()) } } : {}),
-		pi: safe(() => execFileSync(options.piBin ?? "pi", ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()),
+		// A sandboxed run never executes --pi on the host: it is the container's pi.
+		pi: sandbox ? (options.piBin ? `${options.piBin} (mounted)` : sandbox.pi) : safe(() => execFileSync(options.piBin ?? "pi", ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()),
 		k: options.k,
 		tasks: tasks.map((t) => t.id),
 		host: hostname(),
 		parallel,
 		startedAt: new Date().toISOString(),
+		isolation: sandbox ? sandbox.isolation : { mode: "unsafe-host" },
 	};
 	let record = meta;
 	if (options.rerun !== undefined) {
@@ -119,6 +219,9 @@ export async function runExperiment(options: RunOptions): Promise<{ runDir: stri
 		const old = readRun(runDir);
 		const same = old.model === meta.model && old.thinking === meta.thinking && old.k === meta.k && Object.keys(old.arms).join() === Object.keys(meta.arms).join();
 		if (!same) throw new Error(`rerun must match run ${id}: model ${old.model}/${old.thinking}, arms ${Object.keys(old.arms).join(",")}, k ${old.k}; got k ${meta.k}`);
+		// Runs from before the sandbox recorded no isolation: they ran on the host.
+		const mode = (m: RunMeta) => m.isolation?.mode ?? "unsafe-host";
+		if (mode(old) !== mode(meta)) throw new Error(`rerun must match run ${id}: it ran ${mode(old)}, this would run ${mode(meta)}`);
 		record = { ...old, tasks: [...new Set([...old.tasks, ...meta.tasks])], reruns: [...(old.reruns ?? []), { tasks: meta.tasks, reason: options.rerun, at: meta.startedAt, ...(meta.suiteSha ? { suiteSha: meta.suiteSha } : {}) }] };
 	}
 	writeFileSync(join(runDir, "run.json"), `${JSON.stringify(record, null, 2)}\n`);
@@ -136,7 +239,7 @@ export async function runExperiment(options: RunOptions): Promise<{ runDir: stri
 	let finished = jobs.length - queue.length;
 	let stopped: string | undefined;
 	const records: TrialRecord[] = [];
-	const authFile = join(homedir(), ".pi", "agent", "auth.json");
+	const authFile = options.authFile ?? join(homedir(), ".pi", "agent", "auth.json");
 	// One Herdr server per run for a dispatch suite; each trial gets a workspace in it.
 	let herdr: HerdrLab | undefined;
 	if (suite.dispatch && queue.length) {
@@ -144,7 +247,7 @@ export async function runExperiment(options: RunOptions): Promise<{ runDir: stri
 		progress({ herdr: { session: herdr.session, socket: herdr.socket, pid: herdr.pid } });
 	}
 	const one = async (job: (typeof jobs)[number]) => {
-		const spec = { suite, task: job.task, arm: job.arm, n: job.n, runDir, fixture: fixtures.get(job.task.id)!, piBin: options.piBin, authFile, herdr };
+		const spec = { suite, task: job.task, arm: job.arm, n: job.n, runDir, fixture: fixtures.get(job.task.id)!, piBin: options.piBin, authFile, herdr, ...(sandbox ? { sandbox: sandbox.trial } : {}) };
 		let record = await runTrial(spec);
 		if (!record.valid && record.leak && !stopped) {
 			progress({ rerun: `${job.task.id}/${job.arm}/${job.n}`, reason: record.invalid });

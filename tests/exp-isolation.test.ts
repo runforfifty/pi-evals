@@ -143,7 +143,8 @@ test("trial: a suite follow-up resumes the same session once, in every arm", asy
 	assert.equal(r.efficiency.turns, 2);
 });
 
-test("run: a rerun of one task keeps the run's meta and tasks, supersedes the old trials and keeps them", async () => {
+// --unsafe-host (the host runner these fake pis need) is allowed only on macOS.
+test("run: a rerun of one task keeps the run's meta and tasks, supersedes the old trials and keeps them", { skip: process.platform !== "darwin" }, async () => {
 	const { repo, base } = sourceRepo();
 	const root = suite(base, repo);
 	const second = join(root, "tasks", "t2");
@@ -157,8 +158,8 @@ test("run: a rerun of one task keeps the run's meta and tasks, supersedes the ol
 	const saved = process.env.PI_EVALS_STATE_DIR;
 	process.env.PI_EVALS_STATE_DIR = state;
 	try {
-		await runExperiment({ suiteDir: root, arms: ["bare"], k: 1, runId: "r1", piBin: bin });
-		const r = await runExperiment({ suiteDir: root, arms: ["bare"], k: 1, runId: "r1", piBin: bin, tasks: ["t2"], rerun: "prompt fixed" });
+		await runExperiment({ suiteDir: root, arms: ["bare"], k: 1, runId: "r1", piBin: bin, unsafeHost: true });
+		const r = await runExperiment({ suiteDir: root, arms: ["bare"], k: 1, runId: "r1", piBin: bin, tasks: ["t2"], rerun: "prompt fixed", unsafeHost: true });
 		const runDir = join(state, "experiments", "r1");
 		const meta = readRun(runDir);
 		assert.equal(meta.pi, "fixture-pi");
@@ -168,7 +169,9 @@ test("run: a rerun of one task keeps the run's meta and tasks, supersedes the ol
 		assert.equal(r.records.length, 1);
 		assert.equal(readResults(runDir).length, 3, "the superseded record stays in results.jsonl");
 		assert.ok(readdirSync(join(runDir, "trials", "t2", "bare")).some((d) => d.startsWith("1.prev-")), "the superseded trial dir is kept");
-		await assert.rejects(runExperiment({ suiteDir: root, arms: ["bare"], k: 2, runId: "r1", piBin: bin, tasks: ["t2"], rerun: "x" }), /k 2/);
+		await assert.rejects(runExperiment({ suiteDir: root, arms: ["bare"], k: 2, runId: "r1", piBin: bin, tasks: ["t2"], rerun: "x", unsafeHost: true }), /k 2/);
+		await assert.rejects(runExperiment({ suiteDir: root, arms: ["bare"], k: 1, runId: "r1", piBin: bin, tasks: ["t2"], rerun: "x" }), /no exec image/);
+		assert.equal(readRun(runDir).isolation?.mode, "unsafe-host");
 	} finally {
 		if (saved === undefined) delete process.env.PI_EVALS_STATE_DIR;
 		else process.env.PI_EVALS_STATE_DIR = saved;

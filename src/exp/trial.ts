@@ -15,10 +15,13 @@ import { basename, dirname, extname, join, resolve as resolvePath } from "node:p
 import { fileURLToPath } from "node:url";
 import { stateDir } from "../paths.ts";
 import { runScreenshot, type ScreenshotRaw } from "./artifacts.ts";
-import { cloneTree, git } from "./fixture.ts";
+import { cloneTree, GIT_ENV, GIT_HARDEN, git, gitHardenEnv, restoreGitMeta } from "./fixture.ts";
 import { type Efficiency, efficiency, findLeak, gradeTranscript, readSession, shouldNotOutcome } from "./grade.ts";
 import { closeWorkspace, createWorkspace, type HerdrLab, herdrEnv, sweepProcesses, trialProcesses } from "./herdr-lab.ts";
 import { runRpc } from "./rpc.ts";
+import { containerPath, removeContainer, type TrialContainer, trialDockerArgs, proxyModelsJson } from "./sandbox/container.ts";
+import { type ExecBroker, labelOf } from "./sandbox/exec-broker.ts";
+import { dummyAuthJson, type ModelProxy } from "./sandbox/model-proxy.ts";
 import { type Arm, herdrAgentsEntry, type Suite, type Task } from "./task.ts";
 
 export interface TrialOutcomeRaw {
@@ -39,6 +42,8 @@ export interface TrialOutcomeRaw {
 	dispatch?: DispatchRaw;
 	/** Tasks with `screenshot`: the step's exit and its PNG; never part of the outcome. */
 	screenshot?: ScreenshotRaw;
+	/** Sandboxed trials: requests the model proxy accepted and commands the exec broker ran for this trial. */
+	sandbox?: { modelRequests: number; execRuns: number };
 }
 
 export interface DispatchRaw {
@@ -135,6 +140,18 @@ export interface TrialSpec {
 	tmpRoot?: string;
 	/** The run's Herdr lab; required for a dispatch suite. */
 	herdr?: HerdrLab;
+	/** The run's sandbox: the trial's pi runs in a runner container. Without it the trial runs on the host (--unsafe-host). */
+	sandbox?: TrialSandbox;
+}
+
+export interface TrialSandbox {
+	runId: string;
+	/** The runner image the trial container runs. */
+	image: string;
+	proxy: ModelProxy;
+	broker: ExecBroker;
+	sockets: TrialContainer["sockets"];
+	docker?: string;
 }
 
 export const trialDirOf = (runDir: string, task: string, arm: string, n: number) => join(runDir, "trials", task, arm, String(n));
@@ -155,15 +172,18 @@ export function forbiddenFor(suite: Suite, task: Task): string[] {
 	return [...new Set(paths.flatMap((p) => spellings(p, task.home === "work")))];
 }
 
-/** The headless pi command line; `session` resumes that session file (the follow-up turn) instead of starting one. */
-export function piArgs(suite: Suite, task: Task, arm: string, sessionDir: string, followUp?: { session: string; prompt: string }): string[] {
+/**
+ * The headless pi command line; `session` resumes that session file (the follow-up turn) instead of starting one.
+ * `at` maps each host path to where pi sees it (the trial container's paths in a sandboxed trial).
+ */
+export function piArgs(suite: Suite, task: Task, arm: string, sessionDir: string, followUp?: { session: string; prompt: string }, at: (path: string) => string = (p) => p): string[] {
 	const a = suite.arms.get(arm);
 	if (!a) throw new Error(`unknown arm ${arm}; arms: ${[...suite.arms.keys()].join(", ")}`);
-	const args = ["-p", "--mode", "json", "--model", suite.model, "--thinking", suite.thinking, "-ns", "-ne", "-nc", "-np", "--no-mcp", "--no-themes", "-na", "--offline", "--session-dir", sessionDir];
-	if (followUp) args.push("--session", followUp.session);
-	for (const e of [...suite.extensions, ...a.extensions]) args.push("-e", e);
-	for (const s of a.skills) args.push("--skill", s);
-	for (const p of a.appendSystemPrompt) args.push("--append-system-prompt", p);
+	const args = ["-p", "--mode", "json", "--model", suite.model, "--thinking", suite.thinking, "-ns", "-ne", "-nc", "-np", "--no-mcp", "--no-themes", "-na", "--offline", "--session-dir", at(sessionDir)];
+	if (followUp) args.push("--session", at(followUp.session));
+	for (const e of [...suite.extensions, ...a.extensions]) args.push("-e", at(e));
+	for (const s of a.skills) args.push("--skill", at(s));
+	for (const p of a.appendSystemPrompt) args.push("--append-system-prompt", at(p));
 	args.push("--", followUp ? followUp.prompt : task.prompt.trim());
 	return args;
 }
@@ -226,10 +246,15 @@ export function dispatchAgentFiles(suite: Suite, arm: string): Record<string, st
 	return files;
 }
 
-function cleanEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
+/**
+ * The host variables pi-evals passes on to what it starts on the host (checks, the Docker CLI, an unsafe-host pi): an
+ * allow-list, so a token in the runner's env (a GITHUB_TOKEN, the parent's pi or sb session) reaches no trial.
+ */
+export const HOST_ENV_ALLOW = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"];
+
+export function cleanEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = {};
-	// The parent's pi, Herdr and sb session variables must not reach the trial.
-	for (const [k, v] of Object.entries(process.env)) if (!/^(?:PI_|HERDR_|SB_|PI$)/.test(k)) env[k] = v;
+	for (const k of HOST_ENV_ALLOW) if (process.env[k] !== undefined) env[k] = process.env[k];
 	return { ...env, ...extra };
 }
 
@@ -360,7 +385,7 @@ function gradeChildren(trialDir: string, mainEntries: unknown[], forbidden: stri
 	return { children: children.map((c) => c.child), effs: children.map((c) => c.eff), quota, calls };
 }
 
-function runAgent(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, trialDir: string, timeoutMs: number, suffix = "") {
+function runAgent(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, trialDir: string, timeoutMs: number, suffix = "", onTimeout?: () => void) {
 	return new Promise<{ exit: number | null; signal: string | null; timedOut: boolean }>((resolve, reject) => {
 		const child = spawn(bin, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
 		child.stdout.pipe(createWriteStream(join(trialDir, `events${suffix}.jsonl`)));
@@ -368,6 +393,7 @@ function runAgent(bin: string, args: string[], cwd: string, env: NodeJS.ProcessE
 		let timedOut = false;
 		const timer = setTimeout(() => {
 			timedOut = true;
+			onTimeout?.();
 			try {
 				process.kill(-(child.pid as number), "SIGTERM");
 			} catch {}
@@ -386,11 +412,13 @@ function runAgent(bin: string, args: string[], cwd: string, env: NodeJS.ProcessE
 }
 
 function runCheck(task: Task, workDir: string, env: NodeJS.ProcessEnv, trialDir: string): { exit: number | null; ms: number } {
+	// The agent may have left its own .exp-check (a symlink to a host dir): the hidden check goes into a fresh one.
+	rmSync(join(workDir, ".exp-check"), { recursive: true, force: true });
 	cpSync(join(task.dir, "check"), join(workDir, ".exp-check"), { recursive: true });
 	const artifacts = join(trialDir, "artifacts");
 	mkdirSync(artifacts, { recursive: true });
 	const started = Date.now();
-	const r = spawnSync("bash", [join(".exp-check", "check.sh")], { cwd: workDir, env: { ...env, EXP_CHECK_DIR: join(workDir, ".exp-check"), EXP_ARTIFACT_DIR: artifacts }, encoding: "utf8", timeout: (task.check_timeout_s ?? 300) * 1000, maxBuffer: 1 << 26 });
+	const r = spawnSync("bash", [join(".exp-check", "check.sh")], { cwd: workDir, env: { ...env, ...gitHardenEnv(), EXP_CHECK_DIR: join(workDir, ".exp-check"), EXP_ARTIFACT_DIR: artifacts }, encoding: "utf8", timeout: (task.check_timeout_s ?? 300) * 1000, maxBuffer: 1 << 26 });
 	writeFileSync(join(trialDir, "check.log"), `${r.stdout ?? ""}${r.stderr ?? ""}${r.error ? `\n${r.error.message}\n` : ""}\nexit ${r.status}\n`);
 	return { exit: r.status, ms: Date.now() - started };
 }
@@ -479,6 +507,51 @@ export function gradeTrial(spec: { suite: Suite; task: Task; arm: string; n: num
 	return record;
 }
 
+/** The trial's pi (and its follow-up turn) in the runner container, with a model token and, for an image task, an exec token. */
+async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; agentDir: string; sessionDir: string; trialDir: string; timeoutMs: number; startedAt: Date }) {
+	const { suite, task, arm, n } = spec;
+	const sb = spec.sandbox as TrialSandbox;
+	const docker = sb.docker ?? "docker";
+	const key = `${task.id}/${arm}/${n}`;
+	const modelToken = sb.proxy.register(key);
+	const execToken = task.exec ? sb.broker.register({ trial: key, image: task.exec.image, workDir: t.workDir, workdir: task.exec.workdir, platform: task.exec.platform }) : undefined;
+	try {
+		writeFileSync(join(t.agentDir, "auth.json"), dummyAuthJson(modelToken), { mode: 0o600 });
+		writeFileSync(join(t.agentDir, "models.json"), proxyModelsJson());
+		const uid = process.getuid?.() ?? 1000;
+		const gid = process.getgid?.() ?? 1000;
+		// A passwd entry for the trial's uid, so git, whoami and getpass resolve it on the read-only root.
+		const passwd = join(t.box, "passwd");
+		writeFileSync(passwd, `root:x:0:0:root:/root:/bin/bash\ntrial:x:${uid}:${gid}:trial:/home/trial:/bin/bash\n`);
+		const name = `pi-evals-${labelOf(sb.runId)}-${labelOf(key)}`.slice(0, 200);
+		const c: TrialContainer = { name, image: sb.image, runId: sb.runId, user: `${uid}:${gid}`, workDir: t.workDir, agentDir: t.agentDir, sessionDir: t.sessionDir, suiteDir: suite.dir, sockets: sb.sockets, homeIsWork: task.home === "work", piBin: spec.piBin, execToken, passwd };
+		const inside = (p: string) => containerPath(p, c);
+		const run = async (piArgv: string[], suffix: string, ms: number) => {
+			const one = `${name}${suffix}`;
+			const d = trialDockerArgs({ ...c, name: one }, piArgv);
+			try {
+				return await runAgent(docker, d.args, t.workDir, cleanEnv(d.env), t.trialDir, ms, suffix, () => removeContainer(one, docker, cleanEnv()));
+			} finally {
+				removeContainer(one, docker, cleanEnv());
+			}
+		};
+		const args = piArgs(suite, task, arm, t.sessionDir, undefined, inside);
+		writeFileSync(join(t.trialDir, "command.json"), `${JSON.stringify({ bin: docker, args: trialDockerArgs(c, args).args, cwd: t.workDir, isolation: "container", pi: args }, null, 2)}\n`);
+		let r = await run(args, "", t.timeoutMs);
+		let followedUp = false;
+		const first = findSession(t.sessionDir);
+		if (suite.followUp && first && r.exit === 0 && !r.timedOut) {
+			const more = piArgs(suite, task, arm, t.sessionDir, { session: first, prompt: suite.followUp }, inside);
+			r = await run(more, "-2", Math.max(60_000, t.timeoutMs - (Date.now() - t.startedAt.getTime())));
+			followedUp = true;
+		}
+		return { r, followedUp, sandbox: { modelRequests: sb.proxy.requests(key), execRuns: sb.broker.runs(key) } };
+	} finally {
+		sb.proxy.unregister(modelToken);
+		if (execToken) sb.broker.unregister(execToken);
+	}
+}
+
 export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 	const { suite, task, arm, n, runDir, fixture } = spec;
 	const trialDir = trialDirOf(runDir, task.id, arm, n);
@@ -497,7 +570,9 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 			writeFileSync(join(agentDir, name), content);
 		}
 	} else writeFileSync(join(agentDir, "settings.json"), "{}\n");
-	if (spec.authFile && existsSync(spec.authFile)) symlinkSync(spec.authFile, join(agentDir, "auth.json"));
+	if (spec.sandbox) {
+		if (suite.dispatch) throw new Error("a dispatch suite runs only with --unsafe-host until Herdr runs in the trial container");
+	} else if (spec.authFile && existsSync(spec.authFile)) symlinkSync(spec.authFile, join(agentDir, "auth.json"));
 	const sessionDir = join(trialDir, "session");
 	mkdirSync(sessionDir, { recursive: true });
 	const startedAt = new Date();
@@ -505,7 +580,13 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 	let r: { exit: number | null; signal: string | null; timedOut: boolean };
 	let followedUp = false;
 	let dispatchRaw: DispatchRaw | undefined;
-	if (suite.dispatch) {
+	let sandboxRaw: TrialOutcomeRaw["sandbox"];
+	if (spec.sandbox) {
+		const s = await runSandboxed(spec, { box, workDir, agentDir, sessionDir, trialDir, timeoutMs, startedAt });
+		r = s.r;
+		followedUp = s.followedUp;
+		sandboxRaw = s.sandbox;
+	} else if (suite.dispatch) {
 		const lab = spec.herdr;
 		if (!lab) throw new Error("a dispatch suite needs the run's Herdr lab");
 		const ws = createWorkspace(lab, workDir, `${task.id}-${arm}-${n}`);
@@ -535,9 +616,11 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 		}
 	}
 	const endedAt = new Date();
-	const dirty = git(workDir, "status", "--porcelain").length > 0 || git(workDir, "rev-parse", "HEAD") !== fixtureHead;
+	// The agent could write .git: the fixture's config and hooks go back before the host runs any git in the tree.
+	restoreGitMeta(workDir, fixture);
+	const dirty = git(workDir, "status", "--porcelain", "--ignore-submodules=all").length > 0 || git(workDir, "rev-parse", "HEAD") !== fixtureHead;
 	git(workDir, "add", "-A");
-	writeFileSync(join(trialDir, "diff.patch"), execFileSync("git", ["diff", "--cached", "--binary", fixtureHead], { cwd: workDir, maxBuffer: 1 << 28 }));
+	writeFileSync(join(trialDir, "diff.patch"), execFileSync("git", [...GIT_HARDEN, "diff", "--cached", "--binary", fixtureHead], { cwd: workDir, env: GIT_ENV, maxBuffer: 1 << 28 }));
 	const tail = (file: string) => (existsSync(file) ? readFileSync(file, "utf8").slice(-20_000) : "");
 	const suffix = followedUp && !suite.dispatch ? "-2" : "";
 	// RPC mode exits 0 after a provider refusal, so a dispatch trial also reads the refusal from the sessions.
@@ -545,7 +628,7 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 	const quota = suite.dispatch
 		? (mainSession ? quotaInSession(readSession(mainSession)) : false) || childSessions(trialDir).some((f) => quotaInSession(readSession(f))) || (r.exit !== 0 && QUOTA.test(tail(join(trialDir, "stderr.txt"))))
 		: r.exit !== 0 && QUOTA.test(tail(join(trialDir, `stderr${suffix}.txt`)) + tail(join(trialDir, `events${suffix}.jsonl`)));
-	const raw: TrialOutcomeRaw = { exit: r.exit, signal: r.signal, timedOut: r.timedOut, wallMs: endedAt.getTime() - startedAt.getTime(), startedAt: startedAt.toISOString(), endedAt: endedAt.toISOString(), dirty, quota, followedUp, ...(dispatchRaw ? { dispatch: dispatchRaw } : {}) };
+	const raw: TrialOutcomeRaw = { exit: r.exit, signal: r.signal, timedOut: r.timedOut, wallMs: endedAt.getTime() - startedAt.getTime(), startedAt: startedAt.toISOString(), endedAt: endedAt.toISOString(), dirty, quota, followedUp, ...(dispatchRaw ? { dispatch: dispatchRaw } : {}), ...(sandboxRaw ? { sandbox: sandboxRaw } : {}) };
 	if (task.kind !== "should_not") {
 		const env = cleanEnv(task.home === "work" ? { HOME: workDir } : {});
 		const c = runCheck(task, workDir, env, trialDir);

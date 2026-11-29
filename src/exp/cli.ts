@@ -9,12 +9,16 @@ import { applyLabelAnswer, labelAgreement, writeLabelQueue } from "./labels.ts";
 import { experimentsDir, fixturesDir, readResults, readRun, regradeRun, runExperiment, selectTasks, writeSummary } from "./run.ts";
 import { show } from "./show.ts";
 import { latestRecords } from "./summary.ts";
+import { buildRunnerImage } from "./sandbox/container.ts";
 import { loadSuite } from "./task.ts";
 import { applyUiAnswer, uiSummary, writeUiReview } from "./ui-review.ts";
 import { gate } from "./validity.ts";
 
 export const EXP_USAGE = `  pi-evals exp check <suite> [--task id]... [--rebuild] [--ref-runs N]
   pi-evals exp run <suite> --arms a,b --k N [--tasks a,b] [--parallel N] [--run-id id] [--pi <bin>] [--herdr <bin>] [--rerun <reason>]
+                   [--auth <auth.json>] [--runner-image <tag>] [--unsafe-host]
+      (trials run sandboxed in the runner image; --unsafe-host runs them on the host as you, macOS only)
+  pi-evals exp image build [--pi-version V] [--tag T]   (the runner image; default for the host pi's version)
   pi-evals exp grade <run-id|dir>
   pi-evals exp show <run-id|dir> [--json]
   pi-evals exp label <run-id|dir> [--answer <file|->]   (page of flipped trials; --answer writes the labels)
@@ -35,6 +39,12 @@ function runDirOf(arg: string): string {
 
 export async function expMain(args: string[]): Promise<number> {
 	const [sub, target, ...rest] = args;
+	if (sub === "image" && target === "build") {
+		const version = flag(rest, "--pi-version") ?? execFileSync("pi", ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+		const tag = buildRunnerImage({ piVersion: version, tag: flag(rest, "--tag") });
+		process.stdout.write(`built ${tag}\n`);
+		return 0;
+	}
 	if (sub === "check" && target) {
 		const suite = loadSuite(target);
 		const tasks = selectTasks(suite, flags(rest, "--task"));
@@ -79,6 +89,9 @@ export async function expMain(args: string[]): Promise<number> {
 			piBin: flag(rest, "--pi"),
 			herdrBin: flag(rest, "--herdr"),
 			rerun: flag(rest, "--rerun"),
+			unsafeHost: rest.includes("--unsafe-host"),
+			authFile: flag(rest, "--auth"),
+			runnerImage: flag(rest, "--runner-image"),
 			onProgress: (event) => process.stdout.write(`${JSON.stringify(event)}\n`),
 		});
 		process.stdout.write(`${JSON.stringify({ result: { runDir: r.runDir, trials: r.records.length, stopped: r.stopped } })}\n`);

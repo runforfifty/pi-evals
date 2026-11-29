@@ -33,6 +33,12 @@ export interface Task {
 	check_timeout_s?: number;
 	/** A script in check/ run after the check that writes `$EXP_ARTIFACT_DIR/shot.png`; it never changes the outcome. */
 	screenshot?: { script: string; timeout_s?: number };
+	/**
+	 * An image task: `./run-in-image` in a sandboxed trial runs its argv in a fresh, network-less container of this
+	 * image, the work tree copied over `workdir` (default /app). Required for a non-should_not task in a sandboxed run,
+	 * whose check must then grade in a container too.
+	 */
+	exec?: { image: string; workdir?: string; platform?: string };
 	prompt: string;
 }
 
@@ -127,6 +133,12 @@ export function loadTask(dir: string): Task {
 	} else {
 		if (!raw.reference?.patch) throw new Error(`${where}: reference.patch is required`);
 		if (!existsSync(join(dir, "check", "check.sh"))) throw new Error(`${dir}: check/check.sh is required`);
+	}
+	if (raw.exec !== undefined) {
+		const e = raw.exec as { image?: unknown; workdir?: unknown; platform?: unknown };
+		if (typeof e.image !== "string" || !e.image) throw new Error(`${where}: exec.image must name a Docker image`);
+		if (e.workdir !== undefined && (typeof e.workdir !== "string" || !e.workdir.startsWith("/"))) throw new Error(`${where}: exec.workdir must be an absolute path`);
+		if (e.platform !== undefined && typeof e.platform !== "string") throw new Error(`${where}: exec.platform must be a string`);
 	}
 	if (raw.screenshot) {
 		if (raw.kind === "should_not") throw new Error(`${where}: a should_not task cannot take a screenshot`);

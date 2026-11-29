@@ -4,7 +4,7 @@
  * reference solution cannot leak through git. Trials get an APFS clone of it.
  */
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Suite, Task } from "./task.ts";
 
@@ -19,7 +19,48 @@ const IDENTITY = {
 // The user's global and system git config (hooks, signing, templates) stays out of fixture builds.
 export const GIT_ENV = { ...process.env, ...IDENTITY, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
 
-export const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: GIT_ENV, maxBuffer: 1 << 28 }).trim();
+/**
+ * Prepended to every git pi-evals runs on the host: a trial's agent can write the work tree's `.git`, so no repository
+ * setting may start a program (fsmonitor, hooks) or recurse into an embedded repository it planted.
+ */
+export const GIT_HARDEN = ["-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false", "-c", "diff.ignoreSubmodules=all"];
+
+/** The same settings as git's env config (GIT_CONFIG_COUNT), for host scripts such as a task's check.sh. */
+export function gitHardenEnv(): Record<string, string> {
+	const env: Record<string, string> = {};
+	const pairs = GIT_HARDEN.filter((_, i) => i % 2 === 1).map((kv) => kv.split(/=(.*)/s));
+	pairs.forEach(([k, v], i) => {
+		env[`GIT_CONFIG_KEY_${i}`] = k;
+		env[`GIT_CONFIG_VALUE_${i}`] = v ?? "";
+	});
+	env.GIT_CONFIG_COUNT = String(pairs.length);
+	return env;
+}
+
+export const git = (cwd: string, ...args: string[]) => execFileSync("git", [...GIT_HARDEN, ...args], { cwd, encoding: "utf8", env: GIT_ENV, maxBuffer: 1 << 28 }).trim();
+
+/**
+ * Before any host git in a trial's work tree: put back the fixture's `.git/config` and hooks, and drop the files that
+ * could point git elsewhere. A `.git` that is not a plain directory, or holds a symlink anywhere (host git would
+ * follow it to a host path the agent chose), is replaced by the fixture's. Commits the agent made are lost then, but
+ * the work tree they left is what the diff records.
+ */
+export function restoreGitMeta(workDir: string, fixture: string) {
+	const dot = join(workDir, ".git");
+	const from = join(fixture, ".git");
+	let plain = false;
+	try {
+		plain = lstatSync(dot).isDirectory() && !readdirSync(dot, { withFileTypes: true, recursive: true }).some((e) => e.isSymbolicLink());
+	} catch {}
+	if (!plain) {
+		rmSync(dot, { recursive: true, force: true });
+		cpSync(from, dot, { recursive: true });
+		return;
+	}
+	for (const name of ["config", "hooks", "config.worktree", "commondir", "info/attributes", "objects/info/alternates"]) rmSync(join(dot, name), { recursive: true, force: true });
+	cpSync(join(from, "config"), join(dot, "config"));
+	if (existsSync(join(from, "hooks"))) cpSync(join(from, "hooks"), join(dot, "hooks"), { recursive: true });
+}
 
 function extract(repo: string, sha: string, into: string) {
 	execFileSync("sh", ["-c", 'git -C "$1" archive "$2" | tar -x -C "$3"', "sh", repo, sha, into], { env: GIT_ENV, stdio: ["ignore", "ignore", "inherit"] });

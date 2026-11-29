@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Experiment trials run sandboxed by default. Each pi run gets a runner container (`pi-evals exp image build`) with no network, host home or `docker.sock`, and an env pi-evals writes. The trial's `auth.json` is a dummy. A host model proxy accepts only the codex responses path (SSE and WebSocket) with the trial's token, and swaps in the real credential from pi's ModelRuntime. An image task's `./run-in-image` goes through an exec broker that runs a fixed, network-less `docker run` of the task's `exec.image` on the argv. On macOS a relay container exposes the two loopback ports as sockets. `run.json` records `isolation`.
+- Host git in a trial's work tree runs with the fixture's `.git/config` and hooks restored, and with fsmonitor and hooks off. A check's env gets the same settings. The host env passed to checks and the Docker CLI is now an allow-list.
+- `--unsafe-host` keeps the old host runner, for macOS only. Dispatch suites and image-less tasks need it until they are sandboxed.
+
 ## 0.11.1
 
 - The experiment isolation tests now remove their temporary fixtures. Asking the test double for its version no longer leaves `marker.txt` in the checkout.
