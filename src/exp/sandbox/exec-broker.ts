@@ -180,7 +180,9 @@ export async function startExecBroker(options: {
 	const regs = new Map<string, Registration>();
 	const counts = new Map<string, number>();
 	const sockets = new Set<Socket>();
-	const cidDir = mkdtempSync(join(tmpdir(), "pi-evals-cid-"));
+	// Made on the first command, so a broker that runs none leaves nothing behind.
+	let cidDir: string | undefined;
+	const cidPath = (name: string) => join((cidDir ??= mkdtempSync(join(tmpdir(), "pi-evals-cid-"))), `${name}.cid`);
 	const emit = (e: Record<string, unknown>) => options.onEvent?.({ at: new Date().toISOString(), ...e });
 
 	/** Stop one container by the id Docker gave it (its name before it has one) and confirm it gone. */
@@ -256,7 +258,7 @@ export async function startExecBroker(options: {
 			if ([...reg.live].filter((l) => !l.exited).length >= MAX_CONCURRENT) return refuse("too many commands at once");
 			clearTimeout(deadline);
 			const name = `pi-evals-exec-${reg.id}-${randomBytes(4).toString("hex")}`;
-			const cidfile = join(cidDir, `${name}.cid`);
+			const cidfile = cidPath(name);
 			let child: ChildProcess;
 			try {
 				child = spawn(docker, execDockerArgs(reg.target, argv, name, reg.id, cidfile), { env: options.env, stdio: ["ignore", "pipe", "pipe"] });
@@ -348,7 +350,7 @@ export async function startExecBroker(options: {
 			await Promise.all([...regs.keys()].map((t) => revoke(t, "broker closed")));
 			for (const s of sockets) s.destroy();
 			await closeServer(server);
-			rmSync(cidDir, { recursive: true, force: true });
+			if (cidDir) rmSync(cidDir, { recursive: true, force: true });
 		},
 	};
 }
