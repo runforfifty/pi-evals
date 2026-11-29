@@ -145,7 +145,7 @@ test("ISO-18: a trial running when the run stops is stopped at once, gets no dif
 		}
 	}, 50);
 	const t0 = Date.now();
-	const r = await runTrial({ suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir: mkdtempSync(join(tempRoot, "run-")), fixture, sandbox: fakeSandbox(d.bin, { stop: c.signal, limits: { diskPollMs: 600_000 } }) });
+	const r = await runTrial({ tmpRoot: tempRoot, suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir: mkdtempSync(join(tempRoot, "run-")), fixture, sandbox: fakeSandbox(d.bin, { stop: c.signal, limits: { diskPollMs: 600_000 } }) });
 	assert.ok(Date.now() - t0 < 15_000, `the runner ran on (${Date.now() - t0} ms)`);
 	assert.match(r.invalid ?? "", /run stopped: Docker storage/);
 	assert.ok(d.calls().some((x) => x.startsWith("run ")), "the runner never started");
@@ -187,9 +187,10 @@ test("ISO-21: an unlistable session dir or a session with wrong field types make
 
 test("ISO-21: a runner that locks its mounts (chmod 000) does not throw out of the trial", async () => {
 	const { s, fixture } = suite();
-	const lock = `for x in "$@"; do case "$x" in *:/work) w="\${x%%:/work}"; mkdir -p "$w/locked"; chmod 000 "$w/locked";; *:/exp/session) chmod 000 "\${x%%:/exp/session}";; *:/exp/agent) mkdir -p "\${x%%:/exp/agent}/x"; chmod 000 "\${x%%:/exp/agent}/x";; esac; done; exit 0`;
+	// Only the runner (it alone mounts /exp/session) locks its mounts; the diff container mounts /work too.
+	const lock = `printf '%s' "$*" | grep -q /exp/session || exit 0; for x in "$@"; do case "$x" in *:/work) w="\${x%%:/work}"; mkdir -p "$w/locked"; chmod 000 "$w/locked";; *:/exp/session) chmod 000 "\${x%%:/exp/session}";; *:/exp/agent) mkdir -p "\${x%%:/exp/agent}/x"; chmod 000 "\${x%%:/exp/agent}/x";; esac; done; exit 0`;
 	const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { onRun: lock, quick: true });
-	const r = await runTrial({ suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir: mkdtempSync(join(tempRoot, "run-")), fixture, sandbox: fakeSandbox(d.bin, { limits: { diskPollMs: 600_000 } }) });
+	const r = await runTrial({ tmpRoot: tempRoot, suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir: mkdtempSync(join(tempRoot, "run-")), fixture, sandbox: fakeSandbox(d.bin, { limits: { diskPollMs: 600_000 } }) });
 	assert.equal(r.valid, false);
 });
 
@@ -200,7 +201,7 @@ test("ISO-23: with the runner not confirmed stopped, no final measure and no del
 	const fill = `for x in "$@"; do case "$x" in *:/work) head -c 3000000 /dev/zero > "\${x%%:/work}/big.bin";; *:/exp/session) echo '{"type":"session"}' > "\${x%%:/exp/session}/s.jsonl";; esac; done; exit 0`;
 	const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { onRun: fill, quick: true, stuckAll: true });
 	const runDir = mkdtempSync(join(tempRoot, "run-"));
-	const r = await runTrial({ suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir, fixture, sandbox: fakeSandbox(d.bin, { limits: { trialDiskBytes: 1_000_000, diskPollMs: 600_000 } }) });
+	const r = await runTrial({ tmpRoot: tempRoot, suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir, fixture, sandbox: fakeSandbox(d.bin, { limits: { trialDiskBytes: 1_000_000, diskPollMs: 600_000 } }) });
 	assert.match(r.invalid ?? "", /runner not confirmed stopped/);
 	const trialDir = join(runDir, "trials", "t1", "bare", "1");
 	assert.ok(readdirSync(join(trialDir, "session")).includes("s.jsonl"), "the session dir of a runner that may still write was deleted");

@@ -96,7 +96,7 @@ test("ISO-09: a sandboxed trial gives its exec token the trial's absolute deadli
 		broker: { endpoint: { kind: "tcp", host: "127.0.0.1", port: 1 }, register: (x: { deadline?: number }) => ((target = x), "e"), unregister: async () => ({ confirmed: true, leftovers: [] }), runs: () => 0, close: async () => {} },
 	} as unknown as TrialSandbox;
 	const started = Date.now();
-	await runTrial({ suite, task: suite.tasks[0]!, arm: "bare", n: 1, runDir: mkdtempSync(join(tempRoot, "run-")), fixture, sandbox });
+	await runTrial({ tmpRoot: tempRoot, suite, task: suite.tasks[0]!, arm: "bare", n: 1, runDir: mkdtempSync(join(tempRoot, "run-")), fixture, sandbox });
 	assert.ok(target?.deadline, "no deadline on the exec token");
 	assert.ok(Math.abs((target.deadline as number) - (started + 3000)) < 2000, `deadline ${target.deadline} vs ${started + 3000}`);
 });

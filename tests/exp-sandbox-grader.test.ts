@@ -113,7 +113,7 @@ test("ISO-03: a runner Docker cannot confirm stopped makes the trial invalid; no
 		broker: { endpoint: { kind: "tcp", host: "127.0.0.1", port: 1 }, register: () => "e", unregister: async () => ({ confirmed: true, leftovers: [] }), runs: () => 0, close: async () => {} },
 	};
 	const runDir = mkdtempSync(join(tempRoot, "run-"));
-	const r = await runTrial({ suite, task: suite.tasks[0]!, arm: "bare", n: 1, runDir, fixture, sandbox });
+	const r = await runTrial({ tmpRoot: tempRoot, suite, task: suite.tasks[0]!, arm: "bare", n: 1, runDir, fixture, sandbox });
 	assert.equal(r.valid, false);
 	assert.match(r.invalid ?? "", /runner/);
 	const calls = docker.calls();

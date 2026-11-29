@@ -55,7 +55,7 @@ test("ISO-17: a runner that writes past the cap and exits between polls is caugh
 	// No poll ever runs inside the trial: only the final measure can see the growth.
 	const sandbox = fakeSandbox(d.bin, { limits: { trialDiskBytes: 1_000_000, diskPollMs: 600_000 } });
 	const runDir = mkdtempSync(join(tempRoot, "run-"));
-	const r = await runTrial({ suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir, fixture, sandbox });
+	const r = await runTrial({ tmpRoot: tempRoot, suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir, fixture, sandbox });
 	assert.match(r.invalid ?? "", /disk cap/);
 	const trialDir = join(runDir, "trials", "t1", "bare", "1");
 	assert.deepEqual(readdirSync(join(trialDir, "session")), [], "raw session data was kept");

@@ -81,7 +81,7 @@ test("ISO-16: with exec containers not confirmed gone, the host neither reads th
 	const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { quick: true });
 	const sandbox = fakeSandbox(d.bin, { broker: { endpoint: { kind: "tcp", host: "127.0.0.1", port: 1 }, register: () => "e", unregister: async () => ({ confirmed: false, leftovers: ["cx"] }), runs: () => 0, close: async () => {} } });
 	const runDir = mkdtempSync(join(tempRoot, "run-"));
-	const r = await runTrial({ suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir, fixture, sandbox });
+	const r = await runTrial({ tmpRoot: tempRoot, suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir, fixture, sandbox });
 	assert.match(r.invalid ?? "", /exec containers not confirmed/);
 	assert.equal(d.calls().filter((c) => c.startsWith("run ")).length, 1, "a diff container ran after an unconfirmed exec cleanup");
 	assert.ok(!existsSync(join(runDir, "trials", "t1", "bare", "1", "diff.patch")));
@@ -96,7 +96,7 @@ test("ISO-17: a trial that fills its work mount past the cap is stopped at once 
 	const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { onRun: fill });
 	const sandbox = fakeSandbox(d.bin, { limits: { trialDiskBytes: 1_000_000, diskPollMs: 200 } });
 	const t0 = Date.now();
-	const r = await runTrial({ suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir: mkdtempSync(join(tempRoot, "run-")), fixture, sandbox });
+	const r = await runTrial({ tmpRoot: tempRoot, suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir: mkdtempSync(join(tempRoot, "run-")), fixture, sandbox });
 	assert.ok(Date.now() - t0 < 20_000, `the runner ran on to the deadline (${Date.now() - t0} ms)`);
 	assert.match(r.invalid ?? "", /disk cap/);
 	assert.deepEqual(d.running(), []);
