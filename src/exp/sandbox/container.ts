@@ -173,22 +173,36 @@ export function dockerAsync(docker: string, args: string[], opts: { env?: NodeJS
 		const cap = (s: string, d: Buffer) => (s.length < 1 << 20 ? s + d.toString("utf8") : s);
 		child.stdout.on("data", (d: Buffer) => (stdout = cap(stdout, d)));
 		child.stderr.on("data", (d: Buffer) => (stderr = cap(stderr, d)));
+		let killed = false;
+		// A call pi-evals ends (timeout, abort) is killed, its pipes destroyed, and settled on the process's exit: a
+		// helper the CLI left holding its pipes must not hold the caller. Otherwise it settles on close, with all output.
+		const end = () => {
+			if (killed) return;
+			killed = true;
+			child.kill("SIGKILL");
+			child.stdout.destroy();
+			child.stderr.destroy();
+		};
 		const timer = setTimeout(() => {
 			timedOut = true;
-			child.kill("SIGKILL");
+			end();
 		}, opts.timeoutMs ?? 60_000);
-		// An aborted call is killed; its result still arrives, and the caller drops it.
-		const abort = () => child.kill("SIGKILL");
-		opts.signal?.addEventListener("abort", abort, { once: true });
-		child.on("close", () => opts.signal?.removeEventListener("abort", abort));
+		// An aborted call's result still arrives, and the caller drops it.
+		opts.signal?.addEventListener("abort", end, { once: true });
+		const settle = (status: number | null) => {
+			clearTimeout(timer);
+			opts.signal?.removeEventListener("abort", end);
+			resolve({ status, stdout, stderr, timedOut });
+		};
 		child.on("error", (error) => {
 			clearTimeout(timer);
+			opts.signal?.removeEventListener("abort", end);
 			resolve({ status: null, stdout, stderr: stderr || error.message, timedOut });
 		});
-		child.on("close", (status) => {
-			clearTimeout(timer);
-			resolve({ status, stdout, stderr, timedOut });
+		child.on("exit", (status) => {
+			if (killed) settle(status);
 		});
+		child.on("close", (status) => settle(status));
 	});
 }
 

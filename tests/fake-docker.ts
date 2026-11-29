@@ -27,6 +27,8 @@ export interface FakeDockerOptions {
 	sizeRw?: number;
 	/** Seconds `create` and `cp` take before they answer. */
 	createSleep?: number;
+	/** `create` leaves a child holding its stdout and stderr open for this many seconds (a killed CLI's helper). */
+	createHoldsPipes?: number;
 	cpSleep?: number;
 	/** Seconds `inspect --size` takes before it answers. */
 	sizeSleep?: number;
@@ -86,6 +88,7 @@ case "$1" in
     if [ "$label" = pi-evals-owner ]; then cat "$S/owners.txt"; exit 0; fi
     for f in "$S"/args-*; do [ -f "$f" ] && grep -q -- "--label $label" "$f" && basename "$f" | sed 's/^args-//'; done; exit 0 ;;
   create)
+    ${o.createHoldsPipes ? `( exec sleep ${o.createHoldsPipes} ) &` : ""}
     sleep ${o.createSleep ?? 0}
     id="g$RANDOM$RANDOM"; touch "$S/created-$id"; printf '%s\\n' "$*" > "$S/args-$id"; echo "$id"; exit 0 ;;
   start)

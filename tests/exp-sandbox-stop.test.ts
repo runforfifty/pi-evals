@@ -224,13 +224,25 @@ test("ISO-25: an over-cap trial with an unlistable, non-empty dir is cleaned aft
 });
 
 test("ISO-26: the stop signal reaches the grader's docker create", async () => {
-	const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { createSleep: 3 });
+	// The killed CLI leaves a child holding its pipes: the stop must not wait for them to close.
+	const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { createSleep: 3, createHoldsPipes: 8 });
 	const dir = mkdtempSync(join(tempRoot, "g-"));
 	const c = new AbortController();
-	setTimeout(() => c.abort("low"), 300);
-	const t0 = Date.now();
+	// Stop once create is under way and its pipe-holding child is up, whatever the machine's load.
+	let t0 = Date.now();
+	const up = setInterval(() => {
+		if (d.calls().some((x) => x.startsWith("create "))) {
+			clearInterval(up);
+			setTimeout(() => {
+				t0 = Date.now();
+				c.abort("low");
+			}, 300);
+		}
+	}, 50);
 	const r = await runGrader({ image: "img", checkDir: dir, script: "grade.sh", patchDir: dir, artifactDir: join(dir, "art"), log: join(dir, "check.log"), timeoutS: 30, docker: d.bin, confirmMs: 1000, signal: c.signal } as never);
-	assert.ok(Date.now() - t0 < 2500, `create ran on (${Date.now() - t0} ms)`);
+	clearInterval(up);
+	assert.ok(c.signal.aborted, "create ended before the stop");
+	assert.ok(Date.now() - t0 < 2500, `the stop waited on create (${Date.now() - t0} ms after it)`);
 	assert.match((r as { refused?: string }).refused ?? "", /run stopped/);
 	assert.ok(!d.calls().some((x) => x.startsWith("start ")), "the check started after the stop");
 });
