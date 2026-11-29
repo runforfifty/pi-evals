@@ -314,13 +314,14 @@ export async function startExecBroker(options: {
 			child.stderr?.on("data", forward("e"));
 			// No hard layer size here: poll the writable layer and stop the command past the cap.
 			let polling = false;
+			const polls = new AbortController();
 			const layerTimer =
 				!options.storageSize && options.layerBytes
 					? setInterval(() => {
 							const ref = cidOf(cidfile);
 							if (polling || entry.exited || over || !ref) return;
 							polling = true;
-							void dockerAsync(docker, ["inspect", "--size", "-f", "{{.SizeRw}}", ref], { env: options.env, timeoutMs: 30_000 }).then((r) => {
+							void dockerAsync(docker, ["inspect", "--size", "-f", "{{.SizeRw}}", ref], { env: options.env, timeoutMs: 30_000, signal: polls.signal }).then((r) => {
 								polling = false;
 								const size = Number(r.stdout.trim());
 								if (r.status !== 0 || !Number.isFinite(size) || size <= (options.layerBytes as number) || entry.exited || over) return;
@@ -333,6 +334,7 @@ export async function startExecBroker(options: {
 					: undefined;
 			const finish = () => {
 				clearInterval(layerTimer);
+				polls.abort();
 				entry.exited = true;
 				reg.live.delete(entry);
 				rmSync(cidfile, { force: true });

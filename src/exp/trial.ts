@@ -22,7 +22,7 @@ import { runRpc } from "./rpc.ts";
 import { CappedFile, DEFAULT_LIMITS, DEFAULT_MIN_FREE, type DiskBudget, type GradeLimits } from "./sandbox/budget.ts";
 import { cidOf, confirmGone, containerPath, dockerAsync, proxyModelsJson, type TrialContainer, trialDockerArgs } from "./sandbox/container.ts";
 import { type ExecBroker, labelOf } from "./sandbox/exec-broker.ts";
-import { sessionOverCaps, watchDisk } from "./sandbox/disk-watch.ts";
+import { measureTree, sessionOverCaps, watchDisk } from "./sandbox/disk-watch.ts";
 import { diffInContainer, keepPlainFiles, PATCH_NAME, runGrader } from "./sandbox/grader.ts";
 import { dummyAuthJson, type ModelProxy } from "./sandbox/model-proxy.ts";
 import { type Arm, herdrAgentsEntry, type Suite, type Task } from "./task.ts";
@@ -49,7 +49,15 @@ export interface TrialOutcomeRaw {
 	 * Sandboxed trials: requests the model proxy accepted, commands the exec broker ran, whether Docker confirmed every
 	 * runner container gone before the host touched the work tree, and why grading could not go on.
 	 */
-	sandbox?: { modelRequests: number; execRuns: number; stopped: boolean; error?: string; limits?: { logTruncated?: boolean; artifacts?: string } };
+	sandbox?: {
+		modelRequests: number;
+		execRuns: number;
+		stopped: boolean;
+		error?: string;
+		limits?: { logTruncated?: boolean; artifacts?: string };
+		/** A trial the disk watcher stopped keeps only these sizes, not its raw agent and session data. */
+		disk?: { growth: number; sessionBytes?: number; agentBytes?: number };
+	};
 }
 
 export interface DispatchRaw {
@@ -163,6 +171,8 @@ export interface TrialSandbox {
 	/** The run's disk budget, shared by its trials, and the per-trial caps. */
 	budget?: DiskBudget;
 	limits?: Partial<GradeLimits>;
+	/** The run's watch on Docker's own storage: its reason stops a running trial (see watchDockerStorage). */
+	storage?: { reason(): string | undefined };
 	/** `--storage-opt size=` for grading containers, where the storage driver takes it. */
 	storageSize?: string;
 	/** A trial is stopped, and the run stops, below this much free disk where the trial's mounts live (default 5 GiB). */
@@ -372,11 +382,23 @@ export function stampMismatch(arm: Arm, main: ArmStamp | undefined, child?: ArmS
 	return undefined;
 }
 
-function gradeChildren(trialDir: string, mainEntries: unknown[], forbidden: string[]): { children: ChildRecord[]; effs: Efficiency[]; quota: boolean; calls: number } {
+/** A session's entries, or [] and the reason when it cannot be read or parsed (that trial alone is invalid). */
+function tryReadSession(file: string): { entries: unknown[]; error?: string } {
+	try {
+		return { entries: readSession(file) };
+	} catch (error) {
+		return { entries: [], error: `session unreadable (${basename(file)}): ${error instanceof Error ? error.message : String(error)}`.slice(0, 300) };
+	}
+}
+
+function gradeChildren(trialDir: string, mainEntries: unknown[], forbidden: string[]): { children: ChildRecord[]; effs: Efficiency[]; quota: boolean; calls: number; unreadable?: string } {
 	const { calls, bySession } = launches(mainEntries);
 	let quota = false;
+	let unreadable: string | undefined;
 	const children = childSessions(trialDir).map((file) => {
-		const entries = readSession(file);
+		const read = tryReadSession(file);
+		unreadable ??= read.error;
+		const entries = read.entries;
 		const eff = efficiency(entries, sessionWallMs(entries));
 		if (quotaInSession(entries)) quota = true;
 		const who = bySession.get(file) ?? [...bySession.entries()].find(([k]) => basename(k) === basename(file))?.[1] ?? {};
@@ -397,7 +419,7 @@ function gradeChildren(trialDir: string, mainEntries: unknown[], forbidden: stri
 		};
 		return { child, eff };
 	});
-	return { children: children.map((c) => c.child), effs: children.map((c) => c.eff), quota, calls };
+	return { children: children.map((c) => c.child), effs: children.map((c) => c.eff), quota, calls, ...(unreadable ? { unreadable } : {}) };
 }
 
 function runAgent(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, trialDir: string, timeoutMs: number, suffix = "", onTimeout?: () => void, capped?: { eventBytes: number; stderrBytes: number; budget?: DiskBudget }) {
@@ -455,11 +477,14 @@ export function gradeTrial(spec: { suite: Suite; task: Task; arm: string; n: num
 	const { suite, task, arm, n, trialDir } = spec;
 	const raw = JSON.parse(readFileSync(join(trialDir, "outcome.json"), "utf8")) as TrialOutcomeRaw;
 	// A sandboxed trial wrote its session and agent dirs itself: they are measured (lstat) before any is read.
-	const exportOver = raw.sandbox ? sessionOverCaps([join(trialDir, "session"), join(trialDir, "agent")]) : undefined;
+	const exportOver = raw.sandbox && !raw.sandbox.error ? sessionOverCaps([join(trialDir, "session"), join(trialDir, "agent")]) : undefined;
 	if (exportOver && raw.sandbox) raw.sandbox.error ??= exportOver;
-	// A runner Docker never confirmed gone may still have been writing its session: it is not read.
-	const session = raw.sandbox?.stopped === false || exportOver ? undefined : findSession(join(trialDir, "session"));
-	const entries = session ? readSession(session) : [];
+	// A sandbox error (a runner Docker never confirmed gone, a stopped trial whose session may end mid-line) means no
+	// session is parsed; any other read or parse error makes only this trial invalid.
+	const session = raw.sandbox?.stopped === false || raw.sandbox?.error ? undefined : findSession(join(trialDir, "session"));
+	const read = session ? tryReadSession(session) : { entries: [] as unknown[] };
+	const entries = read.entries;
+	let unreadable = read.error;
 	const g = gradeTranscript(entries, { kind: task.kind, forbidden: forbiddenFor(suite, task) });
 	const eff = efficiency(entries, raw.wallMs);
 	let outcome: boolean;
@@ -476,6 +501,7 @@ export function gradeTrial(spec: { suite: Suite; task: Task; arm: string; n: num
 	let quota = raw.quota;
 	if (suite.dispatch) {
 		const graded = gradeChildren(trialDir, entries, forbiddenFor(suite, task));
+		unreadable ??= graded.unreadable;
 		const children = graded.children;
 		const childEfficiency = sumEfficiency(graded.effs);
 		const stats = lastCustom<{ launches?: number; blocked?: number; results?: number; maxConcurrentSeen?: number }>(entries, "exp-dispatch") ?? {};
@@ -508,7 +534,7 @@ export function gradeTrial(spec: { suite: Suite; task: Task; arm: string; n: num
 		};
 	}
 	const leak = g.leak ?? childLeak;
-	const invalid = raw.sandbox?.error ? `sandbox: ${raw.sandbox.error}` : quota ? "quota" : !session ? "no_session" : eff.turns === 0 ? "no_turn" : leak ? `leak: ${leak}` : mismatch ? `arm_mismatch: ${mismatch}` : raw.dispatch?.error ? `rpc: ${raw.dispatch.error}` : undefined;
+	const invalid = raw.sandbox?.error ? `sandbox: ${raw.sandbox.error}` : unreadable ? unreadable : quota ? "quota" : !session ? "no_session" : eff.turns === 0 ? "no_turn" : leak ? `leak: ${leak}` : mismatch ? `arm_mismatch: ${mismatch}` : raw.dispatch?.error ? `rpc: ${raw.dispatch.error}` : undefined;
 	const record: TrialRecord = {
 		task: task.id,
 		kind: task.kind,
@@ -575,6 +601,7 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 		intervalMs: limits.diskPollMs,
 		minFreeBytes: sb.minFreeBytes ?? DEFAULT_MIN_FREE,
 		freePaths: [t.box, t.trialDir],
+		alsoOver: sb.storage ? () => sb.storage?.reason() : undefined,
 		onOver: () => {
 			void revokeAll();
 			stopRunner();
@@ -620,15 +647,16 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 		}
 		// No exec container may outlive the agent: revoke and confirm before the host reads the tree.
 		const rv = await revokeAll();
-		await disk.stop();
+		// The containers are gone: one last measure catches a trial that wrote past its cap between two polls.
+		const fin = await disk.finish();
 		const error = !stopped
 			? "runner not confirmed stopped by Docker; the work tree was not read or graded"
-			: disk.over()
-				? (disk.over() as string)
+			: fin.over
+				? fin.over
 				: rv && !rv.confirmed
 				? `exec containers not confirmed gone: ${rv.leftovers.join(", ") || "docker ps failed"}`
 				: undefined;
-		return { r, followedUp, sandbox: { modelRequests: sb.proxy.requests(key), execRuns: sb.broker.runs(key), stopped, ...(error ? { error } : {}) } };
+		return { r, followedUp, diskOver: fin.over, sandbox: { modelRequests: sb.proxy.requests(key), execRuns: sb.broker.runs(key), stopped, ...(error ? { error } : {}), ...(fin.over ? { disk: { growth: fin.growth } } : {}) } };
 	} finally {
 		await disk.stop();
 		await revokeAll();
@@ -669,6 +697,15 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 		r = s.r;
 		followedUp = s.followedUp;
 		sandboxRaw = s.sandbox;
+		// Over the disk watcher's limits: the raw agent and session data go, and only their sizes are kept.
+		if (s.diskOver && sandboxRaw.disk) {
+			sandboxRaw.disk.sessionBytes = (await measureTree(sessionDir, 1_000_000)).bytes;
+			sandboxRaw.disk.agentBytes = (await measureTree(agentDir, 1_000_000)).bytes;
+			for (const d of [sessionDir, agentDir]) {
+				rmSync(d, { recursive: true, force: true });
+				mkdirSync(d);
+			}
+		}
 	} else if (suite.dispatch) {
 		const lab = spec.herdr;
 		if (!lab) throw new Error("a dispatch suite needs the run's Herdr lab");
@@ -731,7 +768,7 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 	// RPC mode exits 0 after a provider refusal, so a dispatch trial also reads the refusal from the sessions.
 	const mainSession = suite.dispatch ? findSession(sessionDir) : undefined;
 	const quota = suite.dispatch
-		? (mainSession ? quotaInSession(readSession(mainSession)) : false) || childSessions(trialDir).some((f) => quotaInSession(readSession(f))) || (r.exit !== 0 && QUOTA.test(tail(join(trialDir, "stderr.txt"))))
+		? (mainSession ? quotaInSession(tryReadSession(mainSession).entries) : false) || childSessions(trialDir).some((f) => quotaInSession(tryReadSession(f).entries)) || (r.exit !== 0 && QUOTA.test(tail(join(trialDir, "stderr.txt"))))
 		: r.exit !== 0 && QUOTA.test(tail(join(trialDir, `stderr${suffix}.txt`)) + tail(join(trialDir, `events${suffix}.jsonl`)));
 	const raw: TrialOutcomeRaw = { exit: r.exit, signal: r.signal, timedOut: r.timedOut, wallMs: endedAt.getTime() - startedAt.getTime(), startedAt: startedAt.toISOString(), endedAt: endedAt.toISOString(), dirty, quota, followedUp, ...(dispatchRaw ? { dispatch: dispatchRaw } : {}), ...(sandboxRaw ? { sandbox: sandboxRaw } : {}) };
 	if (task.kind !== "should_not" && spec.sandbox) {

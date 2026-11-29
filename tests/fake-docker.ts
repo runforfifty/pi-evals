@@ -25,6 +25,8 @@ export interface FakeDockerOptions {
 	stuckAll?: boolean;
 	/** `inspect --size -f {{.SizeRw}}` answer (bytes in the writable layer). */
 	sizeRw?: number;
+	/** Seconds `inspect --size` takes before it answers. */
+	sizeSleep?: number;
 	/** `run` with `--storage-opt` fails (overlay2 not on xfs with pquota). */
 	noStorageOpt?: boolean;
 	/** `volume ls` with a format lists these lines; `volume ls -q` fails when `volumeQueryFails`. */
@@ -71,7 +73,7 @@ case "$1" in
   inspect)
     fmt="$3"; ref=$(resolve "\${@: -1}")
     if [ "$fmt" = "{{.HostConfig.NetworkMode}}" ]; then echo ${JSON.stringify(o.network ?? "none")}; exit 0; fi
-    if [ "$2" = --size ]; then echo ${o.sizeRw ?? 0}; exit 0; fi
+    if [ "$2" = --size ]; then sleep ${o.sizeSleep ?? 0}; echo ${o.sizeRw ?? 0}; exit 0; fi
     if grep -qx -- "\${@: -1}" "$S/stuck.txt" || [ -f "$S/ctr-$ref" ] || [ -f "$S/created-$ref" ]; then echo running; exit 0; fi
     echo "Error: No such object: $ref" >&2; exit 1 ;;
   ps)

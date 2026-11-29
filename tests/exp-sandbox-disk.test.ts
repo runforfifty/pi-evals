@@ -68,5 +68,6 @@ test("ISO-17: session export caps on files, one file's size and the total", () =
 
 test("ISO-18: storage-opt size is used only where Docker takes it (the real-Docker probe checks it is enforced)", async () => {
 	assert.equal(await detectStorageOpt(fakeDocker(mkdtempSync(join(tempRoot, "d-")), { noStorageOpt: true, quick: true }).bin, "img"), false);
-	assert.equal(await detectStorageOpt(fakeDocker(mkdtempSync(join(tempRoot, "d-")), { quick: true }).bin, "img"), true);
+	// Accepted with no quota error under the size: not enforced (the strict cases are in exp-sandbox-final).
+	assert.equal(await detectStorageOpt(fakeDocker(mkdtempSync(join(tempRoot, "d-")), { quick: true, onRun: "echo rc=0; exit 0" }).bin, "img"), false);
 });

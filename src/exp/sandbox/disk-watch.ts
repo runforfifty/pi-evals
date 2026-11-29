@@ -11,6 +11,7 @@ import { lstatSync, readdirSync, statfsSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { DiskBudget } from "./budget.ts";
+import { dockerFreeBytes } from "./container.ts";
 
 /** Allocated bytes under `dir` (lstat: links are counted as themselves, never followed); `capped` past `maxEntries`. */
 export async function measureTree(dir: string, maxEntries: number): Promise<{ bytes: number; entries: number; capped: boolean }> {
@@ -45,11 +46,17 @@ export const hostFreeBytes = (path: string) => {
 };
 
 export interface DiskWatch {
-	/** Growth at the last poll. */
+	/** Growth at the last measure. */
 	growth(): number;
 	/** Why the watcher called over, if it did. */
 	over(): string | undefined;
+	/** Stop polling at once (an in-flight measure is awaited). */
 	stop(): Promise<void>;
+	/**
+	 * Stop polling and measure once more, after the containers are gone: a trial that wrote past its cap and exited
+	 * between two polls is caught here. The final growth is held in the run budget.
+	 */
+	finish(): Promise<{ over?: string; growth: number }>;
 }
 
 export async function watchDisk(o: {
@@ -63,6 +70,8 @@ export async function watchDisk(o: {
 	/** Paths whose file systems must keep `minFreeBytes` free (default the watched dirs). */
 	freePaths?: string[];
 	freeBytes?: (path: string) => number;
+	/** A reason from outside the trial's mounts (the run's Docker storage watch), checked at every poll. */
+	alsoOver?: () => string | undefined;
 	onOver: (why: string) => void;
 }): Promise<DiskWatch> {
 	const maxEntries = o.maxEntries ?? 500_000;
@@ -86,7 +95,6 @@ export async function watchDisk(o: {
 	};
 	const check = async () => {
 		const t = await total();
-		if (stopped) return;
 		growth = Math.max(0, t.bytes - baseline);
 		// The run's budget always holds what the trial took, whatever else is wrong.
 		const fits = o.budget ? o.budget.hold(o.key, growth) : true;
@@ -100,19 +108,77 @@ export async function watchDisk(o: {
 				if (f < o.minFreeBytes) call(`host free space below the floor (${f} bytes free on ${p}, floor ${o.minFreeBytes})`);
 			}
 		}
+		const outside = o.alsoOver?.();
+		if (outside) call(outside);
 	};
+	// The wait between polls ends at once on stop, so stopping never waits out an interval.
+	let wake: (() => void) | undefined;
+	let timer: NodeJS.Timeout | undefined;
 	const loop = (async () => {
 		while (!stopped) {
-			await new Promise((r) => setTimeout(r, o.intervalMs ?? 3000));
+			await new Promise<void>((r) => {
+				wake = r;
+				timer = setTimeout(r, o.intervalMs ?? 3000);
+			});
 			if (stopped) break;
 			await check();
 		}
 	})();
+	const stop = async () => {
+		stopped = true;
+		clearTimeout(timer);
+		wake?.();
+		await loop;
+	};
+	let finished: Promise<{ over?: string; growth: number }> | undefined;
 	return {
 		growth: () => growth,
 		over: () => over,
+		stop,
+		finish() {
+			finished ??= (async () => {
+				await stop();
+				await check();
+				return { ...(over ? { over } : {}), growth };
+			})();
+			return finished;
+		},
+	};
+}
+
+/**
+ * The run's watch on Docker's own storage (the OrbStack or Docker Desktop VM disk, or the data root), read with df in
+ * a tiny network-less container. Below the floor, or when it cannot be read, `reason()` says so: no trial starts, and
+ * every running trial's disk watcher stops its trial.
+ */
+export async function watchDockerStorage(o: { docker: string; image: string; floorBytes: number; intervalMs?: number; env?: NodeJS.ProcessEnv }): Promise<{ reason(): string | undefined; stop(): Promise<void> }> {
+	let reason: string | undefined;
+	const read = async () => {
+		const free = await dockerFreeBytes(o.docker, o.image, o.env);
+		if (free === undefined) reason = "Docker storage free space could not be read";
+		else if (free < o.floorBytes) reason = `Docker storage free space below the floor (${free} bytes free, floor ${o.floorBytes})`;
+		else reason = undefined;
+	};
+	await read();
+	let stopped = false;
+	let wake: (() => void) | undefined;
+	let timer: NodeJS.Timeout | undefined;
+	const loop = (async () => {
+		while (!stopped) {
+			await new Promise<void>((r) => {
+				wake = r;
+				timer = setTimeout(r, o.intervalMs ?? 15_000);
+			});
+			if (stopped) break;
+			await read();
+		}
+	})();
+	return {
+		reason: () => reason,
 		async stop() {
 			stopped = true;
+			clearTimeout(timer);
+			wake?.();
 			await loop;
 		},
 	};

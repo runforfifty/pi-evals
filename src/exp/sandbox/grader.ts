@@ -118,6 +118,11 @@ export async function runGrader(
 			result.refused = `network ${net || "unknown"}`;
 			return result;
 		}
+		// The layer poller and grading share this end: once the check is over, an inspect in flight is killed and
+		// awaited, and its answer dropped, before the result is published or the log closed.
+		let ended = false;
+		let inflight: Promise<void> | undefined;
+		const polls = new AbortController();
 		const run = await new Promise<{ status: number | null; timedOut: boolean }>((resolve) => {
 			let child;
 			try {
@@ -146,10 +151,11 @@ export async function runGrader(
 			const layer =
 				!g.storageSize && limits.layerBytes
 					? setInterval(() => {
-							if (polling || result.refused) return;
+							if (ended || polling || result.refused) return;
 							polling = true;
-							void dockerAsync(docker, ["inspect", "--size", "-f", "{{.SizeRw}}", ref], { env: g.env, timeoutMs: 30_000 }).then((r) => {
+							inflight = dockerAsync(docker, ["inspect", "--size", "-f", "{{.SizeRw}}", ref], { env: g.env, timeoutMs: 30_000, signal: polls.signal }).then((r) => {
 								polling = false;
+								if (ended) return;
 								const size = Number(r.stdout.trim());
 								if (r.status !== 0 || !Number.isFinite(size) || size <= limits.layerBytes || result.refused) return;
 								result.refused = `the grading container's writable layer grew past ${limits.layerBytes} bytes`;
@@ -176,6 +182,9 @@ export async function runGrader(
 				resolve({ status, timedOut });
 			});
 		});
+		ended = true;
+		polls.abort();
+		await inflight;
 		result.timedOut = run.timedOut;
 		result.exit = run.timedOut || result.refused ? null : run.status;
 		rmSync(g.artifactDir, { recursive: true, force: true });

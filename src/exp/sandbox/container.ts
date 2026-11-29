@@ -154,8 +154,12 @@ export interface DockerResult {
 }
 
 /** The Docker CLI without blocking the event loop: other trials' timers and the broker keep running meanwhile. */
-export function dockerAsync(docker: string, args: string[], opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}): Promise<DockerResult> {
+export function dockerAsync(docker: string, args: string[], opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<DockerResult> {
 	return new Promise((resolve) => {
+		if (opts.signal?.aborted) {
+			resolve({ status: null, stdout: "", stderr: "aborted", timedOut: false });
+			return;
+		}
 		let child;
 		try {
 			child = spawn(docker, args, { env: opts.env, stdio: ["ignore", "pipe", "pipe"] });
@@ -173,6 +177,10 @@ export function dockerAsync(docker: string, args: string[], opts: { env?: NodeJS
 			timedOut = true;
 			child.kill("SIGKILL");
 		}, opts.timeoutMs ?? 60_000);
+		// An aborted call is killed; its result still arrives, and the caller drops it.
+		const abort = () => child.kill("SIGKILL");
+		opts.signal?.addEventListener("abort", abort, { once: true });
+		child.on("close", () => opts.signal?.removeEventListener("abort", abort));
 		child.on("error", (error) => {
 			clearTimeout(timer);
 			resolve({ status: null, stdout, stderr: stderr || error.message, timedOut });
@@ -205,14 +213,33 @@ export async function confirmGone(ref: string, docker = "docker", env?: NodeJS.P
 
 /**
  * Whether this Docker enforces `--storage-opt size=` (overlay2 on xfs with pquota). Accepting the option is not
- * enough: OrbStack takes it and lets a container write past it. So the probe writes 64 MiB under a 32 MiB size and
- * counts the size as enforced only when that write fails. Where it is, exec and grading containers get a hard
- * writable-layer size; elsewhere their layer size is polled.
+ * enough: OrbStack takes it and lets a container write past it. The probe writes 64 MiB twice: in a control container
+ * without a size, which must succeed, and under a 32 MiB size, which must fail with the quota error itself (ENOSPC or
+ * EDQUOT). Anything else (a full disk, another write error, the option refused) counts as not enforced, and exec and
+ * grading layers are polled instead.
  */
 export async function detectStorageOpt(docker: string, image: string, env?: NodeJS.ProcessEnv): Promise<boolean> {
-	const probe = "dd if=/dev/zero of=/tmp/.pi-evals-size-probe bs=1M count=64 2>/dev/null && exit 3; exit 0";
-	const r = await dockerAsync(docker, ["run", "--rm", "--network", "none", "--log-driver", "none", "--storage-opt", "size=32M", "--entrypoint", "sh", image, "-c", probe], { env, timeoutMs: 120_000 });
-	return r.status === 0;
+	const probe = 'dd if=/dev/zero of=/tmp/.pi-evals-size-probe bs=1M count=64 2>&1; echo "rc=$?"';
+	const write = (sized: boolean) =>
+		dockerAsync(docker, ["run", "--rm", "--network", "none", "--log-driver", "none", ...(sized ? ["--storage-opt", "size=32M"] : []), "--entrypoint", "sh", image, "-c", probe], { env, timeoutMs: 120_000 });
+	const control = await write(false);
+	if (control.status !== 0 || !/^rc=0$/m.test(control.stdout)) return false;
+	const sized = await write(true);
+	return sized.status === 0 && /^rc=[1-9]\d*$/m.test(sized.stdout) && QUOTA_ERROR.test(sized.stdout);
+}
+
+const QUOTA_ERROR = /No space left on device|Disk quota exceeded/;
+
+/**
+ * Free bytes on Docker's storage, from `df -Pk /` in a tiny network-less container: its root is an overlay on the data
+ * root, which on macOS is the Docker VM's disk. Undefined when it cannot be read.
+ */
+export async function dockerFreeBytes(docker: string, image: string, env?: NodeJS.ProcessEnv): Promise<number | undefined> {
+	const r = await dockerAsync(docker, ["run", "--rm", "--network", "none", "--log-driver", "none", "--memory", "64m", "--pids-limit", "16", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--entrypoint", "sh", image, "-c", "df -Pk /"], { env, timeoutMs: 60_000 });
+	if (r.status !== 0) return undefined;
+	const row = r.stdout.trim().split("\n").map((l) => l.trim().split(/\s+/)).find((f) => f.length >= 6 && f[f.length - 1] === "/");
+	const kb = row ? Number(row[3]) : Number.NaN;
+	return Number.isFinite(kb) && kb >= 0 ? kb * 1024 : undefined;
 }
 
 /** The id Docker wrote to a cidfile, or undefined before the container was created. */
