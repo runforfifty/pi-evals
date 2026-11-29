@@ -73,7 +73,9 @@ export function importTar(stream: Readable, dest: string, limits: { maxBytes: nu
 			if (state.kind === "data" && state.fd !== undefined) closeSync(state.fd);
 			if (refused) r.refused = refused;
 			stream.removeListener("data", onData);
-			stream.destroy();
+			// After a clean end the rest is drained, not cut, so the writer exits on its own; a refusal stops it.
+			if (refused) stream.destroy();
+			else stream.resume();
 			done(r);
 		};
 		const header = (h: Buffer): string | undefined => {
@@ -162,6 +164,7 @@ export function importTar(stream: Readable, dest: string, limits: { maxBytes: nu
 		};
 		stream.on("data", onData);
 		stream.on("error", () => finish("stream error"));
-		stream.on("end", () => finish(state.kind === "data" && state.left > 0 ? "truncated tar" : undefined));
+		// Only the end blocks finish an import: a stream that stops before them is incomplete, wherever it stops.
+		stream.on("end", () => finish(state.kind === "data" && state.left > 0 ? "truncated tar" : "tar ended without its end blocks"));
 	});
 }

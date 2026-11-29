@@ -9,6 +9,8 @@
 - One absolute deadline per trial covers the runner and its exec containers: at the deadline both tokens are revoked, every container is stopped by its id and confirmed gone, and an unconfirmed one makes the trial invalid. Grading and container cleanup are asynchronous. Exec labels are unique per registration, and cleanup goes by the registered container ids.
 - Disk caps on check.log, the patch, events and stderr, a streamed and checked artifact import, capped proxy and exec logs, and a 4 GiB budget per run.
 - Exec, grader and diff containers drop all capabilities and set `no-new-privileges` and a pids limit. Stale sandbox resources are owned by pid and start time; the sweep checks each removal and reports leftovers. The WebSocket path refuses `Expect` and passes back only WebSocket headers.
+- A deadline cleanup that Docker did not confirm reaches the trial: the broker keeps the result until the trial collects it, and the work tree is read only when the runner and every exec container are confirmed gone.
+- A per-trial disk watcher covers the writable mounts (2 GiB growth, inside the run budget, and a 5 GiB free-disk floor) and stops the trial at once when they are over. Session export has file-count and size caps. Docker keeps no logs of trial-controlled containers. Writable layers get a storage-opt size where the driver takes one and are polled elsewhere. An artifact import counts only with `docker cp` exit 0 and a complete tar, and a refused one leaves nothing behind. A failed volume query counts as a leftover.
 - `--unsafe-host` keeps the old host runner, for macOS only. Dispatch suites and image-less tasks need it until they are sandboxed.
 
 ## 0.11.1

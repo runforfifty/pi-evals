@@ -112,6 +112,8 @@ export function trialDockerArgs(c: TrialContainer, piArgv: string[]): { args: st
 		"--label", "pi-evals-trial=1", "--label", `pi-evals-run=${c.runId}`, "--label", `pi-evals-owner=${ownerId()}`,
 		...(c.cidfile ? ["--cidfile", c.cidfile] : []),
 		"--network", "none",
+		// pi's output reaches pi-evals over attach; Docker keeps no copy of it.
+		"--log-driver", "none",
 		"--user", c.user,
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--pids-limit", "4096", "--memory", c.memory ?? "6g",
@@ -201,6 +203,18 @@ export async function confirmGone(ref: string, docker = "docker", env?: NodeJS.P
 	}
 }
 
+/**
+ * Whether this Docker enforces `--storage-opt size=` (overlay2 on xfs with pquota). Accepting the option is not
+ * enough: OrbStack takes it and lets a container write past it. So the probe writes 64 MiB under a 32 MiB size and
+ * counts the size as enforced only when that write fails. Where it is, exec and grading containers get a hard
+ * writable-layer size; elsewhere their layer size is polled.
+ */
+export async function detectStorageOpt(docker: string, image: string, env?: NodeJS.ProcessEnv): Promise<boolean> {
+	const probe = "dd if=/dev/zero of=/tmp/.pi-evals-size-probe bs=1M count=64 2>/dev/null && exit 3; exit 0";
+	const r = await dockerAsync(docker, ["run", "--rm", "--network", "none", "--log-driver", "none", "--storage-opt", "size=32M", "--entrypoint", "sh", image, "-c", probe], { env, timeoutMs: 120_000 });
+	return r.status === 0;
+}
+
 /** The id Docker wrote to a cidfile, or undefined before the container was created. */
 export function cidOf(cidfile: string): string | undefined {
 	try {
@@ -275,7 +289,10 @@ export function sweepStale(docker = "docker", env?: NodeJS.ProcessEnv): { contai
 		const stale = owner ? !ownerAlive(owner) : pid ? !legacyAlive(pid) : false;
 		if (!stale) continue;
 		run(["volume", "rm", "-f", name]);
-		if (list(["volume", "ls", "-q", "--filter", `name=^${name}$`]).includes(name)) leftovers.push(`volume ${name}`);
+		// Removed only when the query itself succeeded and no longer lists it.
+		const q = run(["volume", "ls", "-q", "--filter", `name=^${name}$`]);
+		if (q.status !== 0) leftovers.push(`volume ${name} (query failed)`);
+		else if ((q.stdout ?? "").split("\n").includes(name)) leftovers.push(`volume ${name}`);
 		else volumes++;
 	}
 	return { containers, volumes, leftovers };
@@ -306,6 +323,8 @@ export async function startRelay(options: { runId: string; image: string; modelP
 		"run", "-d", "--rm", "--name", container, "--label", "pi-evals-relay=1", "--label", pid,
 		...(process.platform === "linux" ? ["--add-host", `${host}:host-gateway`] : []),
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "256m", "--pids-limit", "64",
+		// Readiness is read from its log, so the relay keeps one, rotated and bounded.
+		"--log-driver", "json-file", "--log-opt", "max-size=1m", "--log-opt", "max-file=1",
 		"-v", `${volume}:${IN.sockets}`,
 		options.image, "node", "/opt/pi-evals/relay.mjs",
 		`${IN.sockets}/model.sock=${host}:${options.modelPort}`, `${IN.sockets}/exec.sock=${host}:${options.execPort}`,

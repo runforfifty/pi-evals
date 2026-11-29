@@ -96,6 +96,9 @@ test("probe: every way out of a sandboxed trial is shut; run-in-image works; the
 	const meta = JSON.parse(readFileSync(join(runDir, "run.json"), "utf8"));
 	assert.equal(meta.isolation.mode, "container");
 	assert.equal(meta.isolation.image, image);
+	// ISO-18: a storage-opt size counts only where Docker enforces it; check that against a real write past it.
+	const past = spawnSync("docker", ["run", "--rm", "--network", "none", "--log-driver", "none", "--storage-opt", "size=32M", "--entrypoint", "sh", image, "-c", "dd if=/dev/zero of=/tmp/p bs=1M count=64 2>/dev/null"]);
+	assert.equal(meta.isolation.layer, past.status === 0 || past.status === 125 ? "polled" : "storage-opt", "isolation.layer disagrees with what Docker enforces");
 	const outcome = JSON.parse(readFileSync(join(trial, "outcome.json"), "utf8"));
 	assert.ok(outcome.sandbox.execRuns === 6, "the exec broker ran the probe's commands");
 	// The canary is in no file of the run: session, events, diff, check.log, proxy and exec logs, run.json.

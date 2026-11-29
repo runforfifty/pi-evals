@@ -41,6 +41,8 @@ export interface GraderSpec {
 	/** A host dir holding only diff.patch. */
 	patchDir: string;
 	memory?: string;
+	/** `--storage-opt size=` where the storage driver takes it; elsewhere the writable layer is polled. */
+	storageSize?: string;
 }
 
 /** `docker create` for one grading run: everything here is pi-evals'; only the patch comes from the trial. */
@@ -49,6 +51,9 @@ export function graderCreateArgs(g: GraderSpec, name: string): string[] {
 		"create", "--name", name,
 		"--label", "pi-evals-trial=1", "--label", "pi-evals-grade=1", "--label", `pi-evals-owner=${ownerId()}`,
 		"--network", "none",
+		// The check's output comes back over attach into a capped log; Docker keeps no copy of it.
+		"--log-driver", "none",
+		...(g.storageSize ? ["--storage-opt", `size=${g.storageSize}`] : []),
 		...LOCKED,
 		"--platform", g.platform ?? "linux/amd64",
 		"--memory", g.memory ?? "4g", "--pids-limit", PIDS_LIMIT,
@@ -123,26 +128,58 @@ export async function runGrader(
 				return;
 			}
 			let timedOut = false;
+			// Once pi-evals kills the CLI, its exit ends the wait: a helper holding its pipes must not hold the trial.
+			const killCli = () => {
+				child.kill("SIGKILL");
+				child.once("exit", () => {
+					child.stdout.destroy();
+					child.stderr.destroy();
+					clearTimeout(timer);
+					clearInterval(layer);
+					resolve({ status: null, timedOut });
+				});
+			};
 			child.stdout.on("data", (d: Buffer) => log.write(d));
 			child.stderr.on("data", (d: Buffer) => log.write(d));
+			// Without a hard layer size, the writable layer is polled and the check stopped past its cap.
+			let polling = false;
+			const layer =
+				!g.storageSize && limits.layerBytes
+					? setInterval(() => {
+							if (polling || result.refused) return;
+							polling = true;
+							void dockerAsync(docker, ["inspect", "--size", "-f", "{{.SizeRw}}", ref], { env: g.env, timeoutMs: 30_000 }).then((r) => {
+								polling = false;
+								const size = Number(r.stdout.trim());
+								if (r.status !== 0 || !Number.isFinite(size) || size <= limits.layerBytes || result.refused) return;
+								result.refused = `the grading container's writable layer grew past ${limits.layerBytes} bytes`;
+								log.write(`\n[pi-evals: ${result.refused}; stopped]\n`);
+								void dockerAsync(docker, ["kill", ref], { env: g.env, timeoutMs: 30_000 });
+								killCli();
+							});
+						}, limits.layerPollMs)
+					: undefined;
 			// `start -a` forwards signals and may not return on SIGTERM: stop the container by id, and kill the CLI.
 			const timer = setTimeout(() => {
 				timedOut = true;
 				void dockerAsync(docker, ["kill", ref], { env: g.env, timeoutMs: 30_000 });
-				child.kill("SIGKILL");
+				killCli();
 			}, g.timeoutS * 1000);
 			child.on("error", () => {
 				clearTimeout(timer);
+				clearInterval(layer);
 				resolve({ status: null, timedOut });
 			});
 			child.on("close", (status) => {
 				clearTimeout(timer);
+				clearInterval(layer);
 				resolve({ status, timedOut });
 			});
 		});
 		result.timedOut = run.timedOut;
-		result.exit = run.timedOut ? null : run.status;
+		result.exit = run.timedOut || result.refused ? null : run.status;
 		rmSync(g.artifactDir, { recursive: true, force: true });
+		if (result.refused) return result;
 		result.artifacts = await importArtifacts(docker, ref, g.artifactDir, limits, g.budget, g.env);
 		if (result.artifacts.refused) log.write(`\n[pi-evals: artifacts stopped: ${result.artifacts.refused}]\n`);
 		log.write(`\n${run.timedOut ? `timed out after ${g.timeoutS} s\n` : ""}exit ${result.exit}\n`);
@@ -155,24 +192,29 @@ export async function runGrader(
 	}
 }
 
-/** `docker cp <ref>:/exp/artifacts/. -` into `dest`, entry by entry, stopping the copy at the first refusal. */
-function importArtifacts(docker: string, ref: string, dest: string, limits: GradeLimits, budget: DiskBudget | undefined, env?: NodeJS.ProcessEnv): Promise<TarImport> {
-	return new Promise((resolve) => {
-		let child;
-		try {
-			child = spawn(docker, ["cp", `${ref}:${GRADE.artifacts}/.`, "-"], { env, stdio: ["ignore", "pipe", "ignore"] });
-		} catch {
-			resolve({ files: 0, bytes: 0, entries: 0, skipped: 0, refused: "docker cp did not start" });
-			return;
-		}
-		const timer = setTimeout(() => child.kill("SIGKILL"), 300_000);
-		child.on("error", () => {});
-		importTar(child.stdout, dest, { maxBytes: limits.artifactBytes, maxEntries: limits.artifactEntries, budget }).then((r) => {
-			clearTimeout(timer);
-			if (r.refused) child.kill("SIGKILL");
-			resolve(r);
-		});
+/**
+ * `docker cp <ref>:/exp/artifacts/. -` into `dest`, entry by entry, stopping the copy at the first refusal. The import
+ * counts only with the tar's end blocks and docker cp's exit 0; a refused import leaves no artifacts at all.
+ */
+async function importArtifacts(docker: string, ref: string, dest: string, limits: GradeLimits, budget: DiskBudget | undefined, env?: NodeJS.ProcessEnv): Promise<TarImport> {
+	let child: ReturnType<typeof spawn>;
+	try {
+		child = spawn(docker, ["cp", `${ref}:${GRADE.artifacts}/.`, "-"], { env, stdio: ["ignore", "pipe", "ignore"] });
+	} catch {
+		return { files: 0, bytes: 0, entries: 0, skipped: 0, refused: "docker cp did not start" };
+	}
+	const exited = new Promise<number | null>((resolve) => {
+		child.on("error", () => resolve(null));
+		child.on("close", (code) => resolve(code));
 	});
+	const timer = setTimeout(() => child.kill("SIGKILL"), 300_000);
+	const r = await importTar(child.stdout as NonNullable<typeof child.stdout>, dest, { maxBytes: limits.artifactBytes, maxEntries: limits.artifactEntries, budget });
+	if (r.refused) child.kill("SIGKILL");
+	const code = await exited;
+	clearTimeout(timer);
+	if (!r.refused && code !== 0) r.refused = `docker cp exit ${code}`;
+	if (r.refused) rmSync(dest, { recursive: true, force: true });
+	return r;
 }
 
 const DIFF_SCRIPT = [
@@ -203,7 +245,7 @@ export function diffDockerArgs(d: DiffSpec): string[] {
 	return [
 		"run", "--rm", "--name", d.name,
 		"--label", "pi-evals-trial=1", "--label", `pi-evals-owner=${ownerId()}`,
-		"--network", "none", "--user", d.user, "--read-only", ...LOCKED, "--pids-limit", "256",
+		"--network", "none", "--log-driver", "none", "--user", d.user, "--read-only", ...LOCKED, "--pids-limit", "256",
 		"--tmpfs", "/tmp:rw,size=256m",
 		"-e", "HOME=/tmp", "-e", "GIT_CONFIG_GLOBAL=/dev/null", "-e", "GIT_CONFIG_NOSYSTEM=1", "-e", "GIT_ATTR_NOSYSTEM=1",
 		"-v", `${d.workDir}:/work`, "-v", `${d.outDir}:/out`,

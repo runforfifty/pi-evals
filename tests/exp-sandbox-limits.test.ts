@@ -144,17 +144,24 @@ test("ISO-11: check.log stops at its cap", async () => {
 });
 
 test("ISO-11: artifacts come in as a checked tar stream: links skipped, the size cap stops the import", async () => {
-	const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")));
-	d.setArtifacts(Buffer.concat([tarEntry("./", "5"), tarEntry("./ok.txt", "0", Buffer.from("ok")), tarEntry("./link", "2", Buffer.alloc(0), "/etc/passwd"), tarEntry("./sub/x.txt", "0", Buffer.from("x")), tarEntry("./big.bin", "0", Buffer.alloc(2_000_000)), tarEntry("./after.txt", "0", Buffer.from("a")), tarEnd()]));
-	const dir = mkdtempSync(join(tempRoot, "g-"));
-	const art = join(dir, "art");
-	const r = (await runGrader({ image: "img", checkDir: dir, script: "grade.sh", patchDir: dir, artifactDir: art, log: join(dir, "check.log"), timeoutS: 30, docker: d.bin, confirmMs: 2000, limits: { artifactBytes: 1_000_000 } } as never)) as unknown as { artifacts?: { refused?: string } };
-	assert.equal(readFileSync(join(art, "ok.txt"), "utf8"), "ok");
-	assert.equal(readFileSync(join(art, "sub", "x.txt"), "utf8"), "x");
-	assert.ok(!existsSync(join(art, "link")), "a symlink was imported");
-	assert.ok(!existsSync(join(art, "big.bin")) && !existsSync(join(art, "after.txt")), "the import went past the size cap");
-	assert.match(r.artifacts?.refused ?? "", /size/);
-	assert.ok(d.calls().some((c) => /^cp \S+:\/exp\/artifacts\/\. -$/.test(c)), "artifacts are streamed, not extracted onto the host");
+	const grade = async (entries: Buffer[]) => {
+		const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")));
+		d.setArtifacts(Buffer.concat([tarEntry("./", "5"), tarEntry("./ok.txt", "0", Buffer.from("ok")), tarEntry("./link", "2", Buffer.alloc(0), "/etc/passwd"), tarEntry("./sub/x.txt", "0", Buffer.from("x")), ...entries, tarEnd()]));
+		const dir = mkdtempSync(join(tempRoot, "g-"));
+		const art = join(dir, "art");
+		const r = (await runGrader({ image: "img", checkDir: dir, script: "grade.sh", patchDir: dir, artifactDir: art, log: join(dir, "check.log"), timeoutS: 30, docker: d.bin, confirmMs: 2000, limits: { artifactBytes: 1_000_000 } } as never)) as unknown as { artifacts?: { refused?: string } };
+		assert.ok(d.calls().some((c) => /^cp \S+:\/exp\/artifacts\/\. -$/.test(c)), "artifacts are streamed, not extracted onto the host");
+		return { r, art };
+	};
+	const ok = await grade([]);
+	assert.equal(ok.r.artifacts?.refused, undefined);
+	assert.equal(readFileSync(join(ok.art, "ok.txt"), "utf8"), "ok");
+	assert.equal(readFileSync(join(ok.art, "sub", "x.txt"), "utf8"), "x");
+	assert.ok(!existsSync(join(ok.art, "link")), "a symlink was imported");
+	// Past the size cap the import stops, and (ISO-19) a refused import leaves nothing behind.
+	const big = await grade([tarEntry("./big.bin", "0", Buffer.alloc(2_000_000)), tarEntry("./after.txt", "0", Buffer.from("a"))]);
+	assert.match(big.r.artifacts?.refused ?? "", /size/);
+	assert.ok(!existsSync(big.art), "a refused import left artifacts");
 });
 
 // --- ISO-12 ------------------------------------------------------------------------------------------------------

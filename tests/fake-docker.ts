@@ -21,6 +21,17 @@ export interface FakeDockerOptions {
 	owners?: string[];
 	/** `run` exits at once instead of waiting for its container (a quick command). */
 	quick?: boolean;
+	/** `rm -f` fails for every container id ("c…" and "g…"), as when the daemon will not remove them. */
+	stuckAll?: boolean;
+	/** `inspect --size -f {{.SizeRw}}` answer (bytes in the writable layer). */
+	sizeRw?: number;
+	/** `run` with `--storage-opt` fails (overlay2 not on xfs with pquota). */
+	noStorageOpt?: boolean;
+	/** `volume ls` with a format lists these lines; `volume ls -q` fails when `volumeQueryFails`. */
+	volumes?: string[];
+	volumeQueryFails?: boolean;
+	/** `cp … -` exits with this status after printing the tar. */
+	cpExit?: number;
 }
 
 export function fakeDocker(dir: string, o: FakeDockerOptions = {}) {
@@ -44,6 +55,7 @@ case "$1" in
     [ -n "$cid" ] && printf '%s' "$id" > "$cid"
     [ -n "$name" ] && printf '%s' "$id" > "$S/name-$name"
     printf '%s\\n' "$*" > "$S/args-$id"
+    if [ -n "${o.noStorageOpt ? "1" : ""}" ] && printf '%s' "$*" | grep -q -- --storage-opt; then echo "Error: --storage-opt is supported only for overlay over xfs with 'pquota' mount option" >&2; rm -f "$S/args-$id"; exit 125; fi
     ${o.onRun ?? ""}
     if [ -n "${o.quick ? "1" : ""}" ]; then exit 0; fi
     ( trap '' TERM; exec sleep 600 ) >/dev/null 2>&1 &
@@ -53,11 +65,13 @@ case "$1" in
   rm)
     shift; [ "$1" = -f ] && shift; ref=$(resolve "$1")
     grep -qx -- "$1" "$S/stuck.txt" && { echo "Error: refused" >&2; exit 1; }
+    if [ -n "${o.stuckAll ? "1" : ""}" ]; then case "$ref" in c*|g*) echo "Error: refused" >&2; exit 1;; esac; fi
     [ -f "$S/ctr-$ref" ] && { kill -9 "$(cat "$S/ctr-$ref")" 2>/dev/null; rm -f "$S/ctr-$ref"; }
     rm -f "$S/args-$ref" "$S/created-$ref"; exit 0 ;;
   inspect)
     fmt="$3"; ref=$(resolve "\${@: -1}")
     if [ "$fmt" = "{{.HostConfig.NetworkMode}}" ]; then echo ${JSON.stringify(o.network ?? "none")}; exit 0; fi
+    if [ "$2" = --size ]; then echo ${o.sizeRw ?? 0}; exit 0; fi
     if grep -qx -- "\${@: -1}" "$S/stuck.txt" || [ -f "$S/ctr-$ref" ] || [ -f "$S/created-$ref" ]; then echo running; exit 0; fi
     echo "Error: No such object: $ref" >&2; exit 1 ;;
   ps)
@@ -73,8 +87,14 @@ case "$1" in
     exit ${o.startExit ?? 0} ;;
   cp)
     if [ "\${@: -1}" = - ] && [ -f "$S/artifacts.tar" ]; then cat "$S/artifacts.tar"; fi
+    exit ${o.cpExit ?? 0} ;;
+  logs) echo "relay ready"; exit 0 ;;
+  volume)
+    if [ "$2" = ls ]; then
+      case " $* " in *" -q "*) ${o.volumeQueryFails ? 'echo "Error: daemon unreachable" >&2; exit 1' : "exit 0"} ;; esac
+      printf '%s\\n' ${(o.volumes ?? []).map((v) => JSON.stringify(v)).join(" ") || "''"} | sed '/^$/d'; exit 0
+    fi
     exit 0 ;;
-  volume) exit 0 ;;
   *) exit 0 ;;
 esac
 `,
@@ -98,6 +118,14 @@ esac
 				})
 				.map((f) => f.slice(4)),
 		labelsOf: (id: string) => (existsSync(join(S, `args-${id}`)) ? [...readFileSync(join(S, `args-${id}`), "utf8").matchAll(/--label (\S+)/g)].map((m) => m[1] as string) : []),
+		/** Kill every "container" left (tests that make Docker refuse removal). */
+		killAll: () => {
+			for (const f of readdirSync(S).filter((x) => x.startsWith("ctr-"))) {
+				try {
+					process.kill(Number(readFileSync(join(S, f), "utf8")), "SIGKILL");
+				} catch {}
+			}
+		},
 		setStartOutput: (s: string | Buffer) => writeFileSync(join(S, "start-output"), s),
 		setArtifacts: (tar: Buffer) => writeFileSync(join(S, "artifacts.tar"), tar),
 	};

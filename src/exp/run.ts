@@ -4,22 +4,23 @@
  */
 import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, hostname } from "node:os";
+import { homedir, hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { stateDir } from "../paths.ts";
 import { buildFixture } from "./fixture.ts";
 import { type HerdrLab, startHerdrLab, stopHerdrLab } from "./herdr-lab.ts";
 import { summarize } from "./summary.ts";
 import { loadSuite, type Suite, type Task } from "./task.ts";
-import { DEFAULT_RUN_BUDGET, DiskBudget } from "./sandbox/budget.ts";
-import { imageId, type Relay, runnerImageTag, startRelay, sweepStale } from "./sandbox/container.ts";
+import { DEFAULT_LIMITS, DEFAULT_MIN_FREE, DEFAULT_RUN_BUDGET, DiskBudget } from "./sandbox/budget.ts";
+import { hostFreeBytes } from "./sandbox/disk-watch.ts";
+import { detectStorageOpt, imageId, type Relay, runnerImageTag, startRelay, sweepStale } from "./sandbox/container.ts";
 import { type ExecBroker, startExecBroker } from "./sandbox/exec-broker.ts";
 import { defaultTransport, type Transport } from "./sandbox/listen.ts";
 import { type ModelProxy, piCredentials, type RealCredential, startModelProxy } from "./sandbox/model-proxy.ts";
 import { cleanEnv, gradeTrial, labEnv, runTrial, type TrialRecord, type TrialSandbox, trialDirOf } from "./trial.ts";
 
 /** Bumped when what a sandboxed trial can reach changes; recorded in run.json. */
-export const ISOLATION_REV = 2;
+export const ISOLATION_REV = 3;
 /** Lines each of proxy.jsonl and exec.jsonl keeps. */
 const LOG_LINES = 20_000;
 
@@ -76,7 +77,8 @@ export interface RunMeta {
 	/** Tasks rerun in this run after a task fix; the superseded trials stay in results.jsonl and as `<n>.prev-*` dirs. */
 	reruns?: { tasks: string[]; reason: string; at: string; suiteSha?: string }[];
 	/** How trials were isolated: in a runner container (sandbox) or on the host as the user (unsafe-host). */
-	isolation?: { mode: "container"; rev: number; image: string; imageId: string; transport: Transport } | { mode: "unsafe-host" };
+	/** layer: how exec and grading containers' writable layers are bounded (a storage-opt size, or polled). */
+	isolation?: { mode: "container"; rev: number; image: string; imageId: string; transport: Transport; layer?: "storage-opt" | "polled" } | { mode: "unsafe-host" };
 }
 
 /** Why --unsafe-host is refused here, or undefined: it runs trials as the user on the host, so only on the Mac. */
@@ -130,6 +132,8 @@ async function openSandbox(options: RunOptions, id: string, runDir: string): Pro
 	await creds();
 	const credentials: () => Promise<RealCredential> = creds;
 	const transport = options.transport ?? defaultTransport();
+	// A hard writable-layer size where the storage driver takes one (overlay2 on xfs with pquota); else it is polled.
+	const storageSize = (await detectStorageOpt(docker, image, env)) ? String(DEFAULT_LIMITS.layerBytes) : undefined;
 	// A trial can make the proxy and broker refuse it over and over: each log keeps its first lines only.
 	const log = (file: string) => {
 		let lines = 0;
@@ -147,7 +151,7 @@ async function openSandbox(options: RunOptions, id: string, runDir: string): Pro
 	const close = () => settleAll([() => proxy?.close(), () => broker?.close(), () => relay?.stop(), () => sockDir && rmSync(sockDir, { recursive: true, force: true })]);
 	try {
 		proxy = await startModelProxy({ listen: sockDir ? { kind: "unix", path: join(sockDir, "model.sock") } : { kind: "tcp" }, credentials, upstream: options.proxyUpstream, onEvent: log("proxy.jsonl") });
-		broker = await startExecBroker({ listen: sockDir ? { kind: "unix", path: join(sockDir, "exec.sock") } : { kind: "tcp" }, docker, env, onEvent: log("exec.jsonl") });
+		broker = await startExecBroker({ listen: sockDir ? { kind: "unix", path: join(sockDir, "exec.sock") } : { kind: "tcp" }, docker, env, onEvent: log("exec.jsonl"), storageSize, layerBytes: DEFAULT_LIMITS.layerBytes, layerPollMs: DEFAULT_LIMITS.layerPollMs });
 		let sockets: TrialSandbox["sockets"];
 		if (sockDir) sockets = { kind: "dir", path: sockDir };
 		else {
@@ -155,7 +159,12 @@ async function openSandbox(options: RunOptions, id: string, runDir: string): Pro
 			relay = await startRelay({ runId: id, image, modelPort: port(proxy.endpoint), execPort: port(broker.endpoint), docker, env });
 			sockets = { kind: "volume", name: relay.volume };
 		}
-		return { trial: { runId: id, image, proxy, broker, sockets, docker, budget: new DiskBudget(options.runDiskBytes ?? DEFAULT_RUN_BUDGET) }, isolation: { mode: "container", rev: ISOLATION_REV, image, imageId: imgId, transport }, ...(pi ? { pi } : {}), close };
+		return {
+			trial: { runId: id, image, proxy, broker, sockets, docker, budget: new DiskBudget(options.runDiskBytes ?? DEFAULT_RUN_BUDGET), storageSize, minFreeBytes: DEFAULT_MIN_FREE },
+			isolation: { mode: "container", rev: ISOLATION_REV, image, imageId: imgId, transport, layer: storageSize ? "storage-opt" : "polled" },
+			...(pi ? { pi } : {}),
+			close,
+		};
 	} catch (error) {
 		await close();
 		throw error;
@@ -272,7 +281,22 @@ async function runWith(options: RunOptions, suite: Suite, tasks: Task[], id: str
 		herdr = await startHerdrLab({ id, serverEnv: labEnv(options.piBin), bin: options.herdrBin });
 		progress({ herdr: { session: herdr.session, socket: herdr.socket, pid: herdr.pid } });
 	}
+	// Below the free-space floor where trials write, no further trial starts.
+	const lowDisk = () => {
+		if (!sandbox) return undefined;
+		const floor = sandbox.trial.minFreeBytes ?? DEFAULT_MIN_FREE;
+		for (const p of [runDir, tmpdir()]) {
+			const free = hostFreeBytes(p);
+			if (free < floor) return `host free space below the floor (${free} bytes free on ${p}, floor ${floor})`;
+		}
+		return undefined;
+	};
 	const one = async (job: (typeof jobs)[number]) => {
+		const low = lowDisk();
+		if (low) {
+			stopped ??= low;
+			return;
+		}
 		const spec = { suite, task: job.task, arm: job.arm, n: job.n, runDir, fixture: fixtures.get(job.task.id)!, piBin: options.piBin, authFile, herdr, ...(sandbox ? { sandbox: sandbox.trial } : {}) };
 		let record = await runTrial(spec);
 		if (!record.valid && record.leak && !stopped) {
@@ -281,6 +305,7 @@ async function runWith(options: RunOptions, suite: Suite, tasks: Task[], id: str
 			record = await runTrial(spec);
 		}
 		if (record.quota) stopped = `quota refusal in ${job.task.id}/${job.arm}/${job.n}`;
+		else if (record.invalid?.includes("host free space below the floor")) stopped = `host free space below the floor in ${job.task.id}/${job.arm}/${job.n}`;
 		else if (record.invalid?.includes("run disk budget exhausted")) stopped = `run disk budget exhausted in ${job.task.id}/${job.arm}/${job.n}`;
 		// pi that wrote no session did not start (a bad flag, a missing extension file): every later trial would fail too.
 		else if (record.invalid === "no_session") stopped = `pi wrote no session in ${job.task.id}/${job.arm}/${job.n}; see its stderr.txt`;

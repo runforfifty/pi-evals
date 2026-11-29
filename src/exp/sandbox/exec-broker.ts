@@ -85,11 +85,15 @@ export function parseArgv(line: string): string[] | { refused: string } {
 }
 
 /** The fixed docker command for one request: everything but the trailing argv is pi-evals'. */
-export function execDockerArgs(t: ExecTarget, argv: string[], name: string, id = labelOf(t.trial), cidfile?: string): string[] {
+export function execDockerArgs(t: ExecTarget, argv: string[], name: string, id = labelOf(t.trial), cidfile?: string, storageSize?: string): string[] {
 	return [
 		"run", "--rm", "--name", name,
 		...(cidfile ? ["--cidfile", cidfile] : []),
 		"--network", "none",
+		// Output comes back over attach and the broker socket; Docker keeps no copy of it.
+		"--log-driver", "none",
+		// A hard size for the writable layer where the storage driver takes one; elsewhere it is polled.
+		...(storageSize ? ["--storage-opt", `size=${storageSize}`] : []),
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", EXEC_PIDS_LIMIT,
 		"--label", "pi-evals-trial=1", "--label", `pi-evals-exec=${id}`, "--label", `pi-evals-owner=${ownerId()}`,
 		"--platform", t.platform ?? "linux/amd64",
@@ -160,6 +164,8 @@ interface Registration {
 	live: Set<Live>;
 	timer?: NodeJS.Timeout;
 	revoking?: Promise<Revoked>;
+	/** The revocation's result, kept until the trial collects it with unregister(). */
+	result?: Revoked;
 	/** Why the registration was revoked, when its callers are told (the deadline). */
 	notice?: string;
 }
@@ -173,6 +179,11 @@ export async function startExecBroker(options: {
 	handshakeMs?: number;
 	/** How long to wait for Docker to confirm a stopped container gone (default 60 s). */
 	confirmMs?: number;
+	/** `--storage-opt size=` for every exec container, where the storage driver takes it (see detectStorageOpt). */
+	storageSize?: string;
+	/** Without storageSize: a container whose writable layer passes this many bytes is stopped (polled). */
+	layerBytes?: number;
+	layerPollMs?: number;
 }): Promise<ExecBroker> {
 	const docker = options.docker ?? "docker";
 	const maxOutput = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT;
@@ -210,9 +221,14 @@ export async function startExecBroker(options: {
 			}
 			// Anything of this registration Docker still lists (its label is unique to it).
 			const listed = await dockerAsync(docker, ["ps", "-aq", "--filter", `label=pi-evals-exec=${reg.id}`], { env: options.env, timeoutMs: 30_000 });
-			for (const id of listed.stdout.split("\n").filter(Boolean)) if (!(await confirmGone(id, docker, options.env, options.confirmMs))) leftovers.push(id);
-			regs.delete(token);
-			const r = { confirmed: leftovers.length === 0 && listed.status === 0, leftovers };
+			for (const id of listed.stdout.split("\n").filter(Boolean)) {
+				if (leftovers.some((l) => l === id || id.startsWith(l) || l.startsWith(id))) continue;
+				if (!(await confirmGone(id, docker, options.env, options.confirmMs))) leftovers.push(id);
+			}
+			if (listed.status !== 0) leftovers.push(`exec containers of ${reg.target.trial} (docker ps failed)`);
+			// Kept in regs until unregister() collects it: a failed deadline cleanup must reach the trial.
+			const r = { confirmed: leftovers.length === 0, leftovers };
+			reg.result = r;
 			if (!r.confirmed) emit({ trial: reg.target.trial, leftovers });
 			return r;
 		})();
@@ -261,7 +277,7 @@ export async function startExecBroker(options: {
 			const cidfile = cidPath(name);
 			let child: ChildProcess;
 			try {
-				child = spawn(docker, execDockerArgs(reg.target, argv, name, reg.id, cidfile), { env: options.env, stdio: ["ignore", "pipe", "pipe"] });
+				child = spawn(docker, execDockerArgs(reg.target, argv, name, reg.id, cidfile, options.storageSize), { env: options.env, stdio: ["ignore", "pipe", "pipe"] });
 			} catch (error) {
 				frame({ err: `docker: ${error instanceof Error ? error.message : String(error)}` });
 				socket.end();
@@ -296,7 +312,27 @@ export async function startExecBroker(options: {
 			};
 			child.stdout?.on("data", forward("o"));
 			child.stderr?.on("data", forward("e"));
+			// No hard layer size here: poll the writable layer and stop the command past the cap.
+			let polling = false;
+			const layerTimer =
+				!options.storageSize && options.layerBytes
+					? setInterval(() => {
+							const ref = cidOf(cidfile);
+							if (polling || entry.exited || over || !ref) return;
+							polling = true;
+							void dockerAsync(docker, ["inspect", "--size", "-f", "{{.SizeRw}}", ref], { env: options.env, timeoutMs: 30_000 }).then((r) => {
+								polling = false;
+								const size = Number(r.stdout.trim());
+								if (r.status !== 0 || !Number.isFinite(size) || size <= (options.layerBytes as number) || entry.exited || over) return;
+								over = true;
+								emit({ trial: reg.target.trial, layerBytes: size });
+								frame({ err: `pi-evals exec broker: the container's writable layer grew past ${options.layerBytes} bytes; the command was stopped` });
+								void stopLive(entry).then(() => socket.end());
+							});
+						}, options.layerPollMs ?? 5000)
+					: undefined;
 			const finish = () => {
+				clearInterval(layerTimer);
 				entry.exited = true;
 				reg.live.delete(entry);
 				rmSync(cidfile, { force: true });
@@ -310,7 +346,8 @@ export async function startExecBroker(options: {
 				if (entry.exited) return;
 				finish();
 				// Revoked at the deadline: the revocation tells the caller once the container is confirmed gone.
-				if (reg.notice) return;
+				// Stopped over a cap: that path ends the socket once the container is confirmed gone.
+				if (reg.notice || over) return;
 				if (!over) frame({ x: code ?? (signal ? 128 + 9 : 1) });
 				socket.end();
 			});
@@ -344,10 +381,17 @@ export async function startExecBroker(options: {
 			}
 			return token;
 		},
-		unregister: (token) => revoke(token, "token revoked"),
+		// The stored result of an earlier (deadline) revocation, or a new one; an unknown token is never "confirmed".
+		async unregister(token) {
+			if (!regs.has(token)) return { confirmed: false, leftovers: ["unknown exec registration"] };
+			const r = await revoke(token, "token revoked");
+			regs.delete(token);
+			return r;
+		},
 		runs: (trial) => counts.get(trial) ?? 0,
 		async close() {
 			await Promise.all([...regs.keys()].map((t) => revoke(t, "broker closed")));
+			regs.clear();
 			for (const s of sockets) s.destroy();
 			await closeServer(server);
 			if (cidDir) rmSync(cidDir, { recursive: true, force: true });

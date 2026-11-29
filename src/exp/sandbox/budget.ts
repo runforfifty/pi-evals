@@ -12,6 +12,20 @@ export class DiskBudget {
 	constructor(max: number) {
 		this.max = max;
 	}
+	private readonly holds = new Map<string, number>();
+	/**
+	 * Hold `n` bytes for `key` (a trial's mount growth), replacing what it held. False, and the budget exhausted, when
+	 * the hold does not fit; the hold is kept at `n` either way, so later trials see the disk it took.
+	 */
+	hold(key: string, n: number): boolean {
+		this.used += n - (this.holds.get(key) ?? 0);
+		this.holds.set(key, n);
+		if (this.used > this.max) {
+			this.exhausted = true;
+			return false;
+		}
+		return true;
+	}
 	/** Reserve up to `n` bytes; returns how many were granted. */
 	take(n: number): number {
 		const granted = Math.max(0, Math.min(n, this.max - this.used));
@@ -60,6 +74,12 @@ export interface GradeLimits {
 	artifactEntries: number;
 	eventBytes: number;
 	stderrBytes: number;
+	/** Growth of the trial's writable mounts (work tree, agent and session dirs), polled every `diskPollMs`. */
+	trialDiskBytes: number;
+	diskPollMs: number;
+	/** A grading or exec container's writable layer, polled every `layerPollMs` where no storage-opt size applies. */
+	layerBytes: number;
+	layerPollMs: number;
 }
 
 export const DEFAULT_LIMITS: GradeLimits = {
@@ -69,7 +89,14 @@ export const DEFAULT_LIMITS: GradeLimits = {
 	artifactEntries: 2000,
 	eventBytes: 64 << 20,
 	stderrBytes: 4 << 20,
+	trialDiskBytes: 2 * 1024 ** 3,
+	diskPollMs: 3000,
+	layerBytes: 8 * 1024 ** 3,
+	layerPollMs: 5000,
 };
+
+/** A run stops starting trials, and a running trial is stopped, below this much free host disk. */
+export const DEFAULT_MIN_FREE = 5 * 1024 ** 3;
 
 /** A run's trials together. */
 export const DEFAULT_RUN_BUDGET = 4 * 1024 ** 3;
