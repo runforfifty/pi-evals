@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.12.1 (unreleased)
+## 0.12.1
 
 - Fix trials on rootless Docker: the runner can write its work tree and session, and the diff container can write `diff.patch`.
   The runner and diff containers use container root only if a bind-mount write confirms it maps to the non-root host user.
