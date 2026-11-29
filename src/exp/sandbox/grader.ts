@@ -8,16 +8,19 @@
  * - The check: the task's `exec.check` script runs in a fresh container of the task's image, created with
  *   `--network none` (refused if Docker reports any other network), no capabilities, no-new-privileges and a pids
  *   limit, with only the task's check/ and the patch mounted read-only. Its output goes to a capped check.log;
- *   artifacts come back as a `docker cp … -` tar stream checked entry by entry (tar-import.ts).
+ *   artifacts come from a checked tar stream or, on a user-namespaced daemon, a watched bind mount.
  *
  * The grader runs as the image's default user (root for SWE-Bench Pro) with every capability dropped: root still owns
  * the image's work dir, so `git apply` and the tests need none back.
  */
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { importArtifactTree, removeArtifactTree } from "./artifact-bind.ts";
+import { watchDisk, type DiskWatch } from "./disk-watch.ts";
 import { GIT_HARDEN } from "../fixture.ts";
-import { CappedFile, DEFAULT_LIMITS, type DiskBudget, type GradeLimits } from "./budget.ts";
+import { CappedFile, DEFAULT_LIMITS, DEFAULT_MIN_FREE, type DiskBudget, type GradeLimits } from "./budget.ts";
 import { confirmGone, dockerAsync, ownerId } from "./container.ts";
 import { importTar, type TarImport } from "./tar-import.ts";
 
@@ -46,7 +49,7 @@ export interface GraderSpec {
 }
 
 /** `docker create` for one grading run: everything here is pi-evals'; only the patch comes from the trial. */
-export function graderCreateArgs(g: GraderSpec, name: string): string[] {
+export function graderCreateArgs(g: GraderSpec, name: string, artifactMount?: string): string[] {
 	return [
 		"create", "--name", name,
 		"--label", "pi-evals-trial=1", "--label", "pi-evals-grade=1", "--label", `pi-evals-owner=${ownerId()}`,
@@ -59,10 +62,11 @@ export function graderCreateArgs(g: GraderSpec, name: string): string[] {
 		"--memory", g.memory ?? "4g", "--pids-limit", PIDS_LIMIT,
 		"-v", `${g.checkDir}:${GRADE.check}:ro`,
 		"-v", `${g.patchDir}:${GRADE.input}:ro`,
+		...(artifactMount ? ["-v", `${artifactMount}:${GRADE.artifacts}:rw`] : []),
 		"-e", `EXP_CHECK_DIR=${GRADE.check}`, "-e", `EXP_PATCH=${GRADE.input}/${PATCH_NAME}`, "-e", `EXP_ARTIFACT_DIR=${GRADE.artifacts}`, "-e", `EXP_WORKDIR=${g.workdir ?? "/app"}`,
 		"--entrypoint", "bash",
 		g.image,
-		"-c", `mkdir -p ${GRADE.artifacts} && { cd -- "$1" || { echo "pi-evals: work dir $1 missing in the image" >&2; exit 125; }; } && exec bash "${GRADE.check}/$2"`,
+		"-c", `mkdir -p ${GRADE.artifacts} && ${artifactMount ? `{ test -w ${GRADE.artifacts} || { echo 'grader user cannot write its private artifact mount' >&2; exit 125; }; } && ` : ""}{ cd -- "$1" || { echo "pi-evals: work dir $1 missing in the image" >&2; exit 125; }; } && exec bash "${GRADE.check}/$2"`,
 		"bash", g.workdir ?? "/app", g.script,
 	];
 }
@@ -136,7 +140,7 @@ export interface GradeResult {
 export const stopReason = (signal?: AbortSignal) => (signal?.aborted ? `run stopped: ${String(signal.reason)}` : undefined);
 
 export async function runGrader(
-	g: GraderSpec & { artifactDir: string; log: string; timeoutS: number; docker?: string; env?: NodeJS.ProcessEnv; limits?: Partial<GradeLimits>; budget?: DiskBudget; confirmMs?: number; signal?: AbortSignal },
+	g: GraderSpec & { bindArtifacts?: () => Promise<string | undefined>; artifactDir: string; log: string; timeoutS: number; docker?: string; env?: NodeJS.ProcessEnv; limits?: Partial<GradeLimits>; budget?: DiskBudget; confirmMs?: number; signal?: AbortSignal },
 ): Promise<GradeResult> {
 	const docker = g.docker ?? "docker";
 	const limits = { ...DEFAULT_LIMITS, ...g.limits };
@@ -145,6 +149,12 @@ export async function runGrader(
 	const log = new CappedFile(g.log, limits.logBytes, g.budget);
 	const result: GradeResult = { exit: null, ms: 0 };
 	let ref = name;
+	let stageRoot: string | undefined;
+	let stage: string | undefined;
+	let disk: DiskWatch | undefined;
+	let confirmed: boolean | undefined;
+	const diskStop = new AbortController();
+	const signal = g.bindArtifacts ? AbortSignal.any([diskStop.signal, ...(g.signal ? [g.signal] : [])]) : g.signal;
 	try {
 		// The run stopped (Docker storage low): no grading container is created.
 		const before = stopReason(g.signal);
@@ -154,8 +164,17 @@ export async function runGrader(
 			return result;
 		}
 		// The stop kills a slow create; whatever the daemon still made is removed by name in the finally.
-		const c = await dockerAsync(docker, graderCreateArgs(g, name), { env: g.env, timeoutMs: 300_000, signal: g.signal });
-		const stoppedCreate = stopReason(g.signal);
+		if (g.bindArtifacts) {
+			const reason = await g.bindArtifacts();
+			if (reason) { result.refused = reason; log.write(`[pi-evals: ${reason}]\n`); return result; }
+			// The grader may chmod its mount root. Keep the parent private and outside the container.
+			stageRoot = mkdtempSync(join(tmpdir(), "pi-evals-grade-out-"));
+			stage = join(stageRoot, "output");
+			mkdirSync(stage, { mode: 0o700 });
+			disk = await watchDisk({ key: name, dirs: [stage], capBytes: limits.artifactBytes, maxEntries: limits.artifactEntries, intervalMs: limits.diskPollMs, budget: g.budget, minFreeBytes: DEFAULT_MIN_FREE, onOver: why => diskStop.abort(why) });
+		}
+		const c = await dockerAsync(docker, graderCreateArgs(g, name, stage), { env: g.env, timeoutMs: 300_000, signal });
+		const stoppedCreate = stopReason(signal);
 		if (stoppedCreate) {
 			log.write(`[pi-evals: ${stoppedCreate}]\n`);
 			result.refused = stoppedCreate;
@@ -173,7 +192,7 @@ export async function runGrader(
 			result.refused = `network ${net || "unknown"}`;
 			return result;
 		}
-		const late = stopReason(g.signal);
+		const late = stopReason(signal);
 		if (late) {
 			log.write(`[pi-evals: ${late}]\n`);
 			result.refused = late;
@@ -229,13 +248,13 @@ export async function runGrader(
 			// The run's stop: the check is stopped as at its timeout, and refused.
 			const onStop = () => {
 				if (ended || result.refused) return;
-				result.refused = stopReason(g.signal);
+				result.refused = stopReason(signal);
 				log.write(`\n[pi-evals: ${result.refused}; stopped]\n`);
 				void dockerAsync(docker, ["kill", ref], { env: g.env, timeoutMs: 30_000 });
 				killCli();
 			};
-			g.signal?.addEventListener("abort", onStop, { once: true });
-			child.on("close", () => g.signal?.removeEventListener("abort", onStop));
+			signal?.addEventListener("abort", onStop, { once: true });
+			child.on("close", () => signal?.removeEventListener("abort", onStop));
 			// `start -a` forwards signals and may not return on SIGTERM: stop the container by id, and kill the CLI.
 			const timer = setTimeout(() => {
 				timedOut = true;
@@ -260,12 +279,27 @@ export async function runGrader(
 		result.exit = run.timedOut || result.refused ? null : run.status;
 		rmSync(g.artifactDir, { recursive: true, force: true });
 		if (result.refused) return result;
-		result.artifacts = await importArtifacts(docker, ref, g.artifactDir, limits, g.budget, g.env, g.signal);
+		if (stage && disk) {
+			confirmed = await confirmGone(ref, docker, g.env, g.confirmMs);
+			if (!confirmed) return result;
+			const last = await disk.finish();
+			if (last.over) { result.exit = null; result.refused = last.over; log.write(`[pi-evals: ${last.over}]\n`); return result; }
+			result.artifacts = await importArtifactTree(stage, g.artifactDir, limits, g.budget, signal);
+			if (result.artifacts.refused) rmSync(g.artifactDir, { recursive: true, force: true });
+		} else result.artifacts = await importArtifacts(docker, ref, g.artifactDir, limits, log, g.budget, g.env, signal);
 		if (result.artifacts.refused) log.write(`\n[pi-evals: artifacts stopped: ${result.artifacts.refused}]\n`);
 		log.write(`\n${run.timedOut ? `timed out after ${g.timeoutS} s\n` : ""}exit ${result.exit}\n`);
 		return result;
 	} finally {
-		if (!(await confirmGone(ref, docker, g.env, g.confirmMs))) result.leftover = ref;
+		confirmed ??= await confirmGone(ref, docker, g.env, g.confirmMs);
+		await disk?.stop();
+		if (!confirmed) {
+			result.leftover = ref;
+			if (stage) log.write(`[pi-evals: unconfirmed grader; retained artifact mount ${stage}]\n`);
+		} else if (stageRoot) {
+			try { await removeArtifactTree(stageRoot); g.budget?.hold(name, 0); }
+			catch (error) { result.exit = null; result.refused = `artifact cleanup failed: ${error}`; log.write(`[pi-evals: ${result.refused}]\n`); }
+		}
 		result.logTruncated = log.truncated;
 		log.close();
 		result.ms = Date.now() - started;
@@ -276,15 +310,19 @@ export async function runGrader(
  * `docker cp <ref>:/exp/artifacts/. -` into `dest`, entry by entry, stopping the copy at the first refusal. The import
  * counts only with the tar's end blocks and docker cp's exit 0; a refused import leaves no artifacts at all.
  */
-async function importArtifacts(docker: string, ref: string, dest: string, limits: GradeLimits, budget: DiskBudget | undefined, env?: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<TarImport> {
+async function importArtifacts(docker: string, ref: string, dest: string, limits: GradeLimits, log: CappedFile, budget: DiskBudget | undefined, env?: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<TarImport> {
 	const before = stopReason(signal);
 	if (before) return { files: 0, bytes: 0, entries: 0, skipped: 0, refused: before };
 	let child: ReturnType<typeof spawn>;
 	try {
-		child = spawn(docker, ["cp", `${ref}:${GRADE.artifacts}/.`, "-"], { env, stdio: ["ignore", "pipe", "ignore"] });
+		child = spawn(docker, ["cp", `${ref}:${GRADE.artifacts}/.`, "-"], { env, stdio: ["ignore", "pipe", "pipe"] });
+		child.stderr?.on("data", (d: Buffer) => log.write(d));
 	} catch {
 		return { files: 0, bytes: 0, entries: 0, skipped: 0, refused: "docker cp did not start" };
 	}
+	// Drain the daemon diagnostic even if the process exit arrives before the pipe closes.
+	const stderr = child.stderr!;
+	const drained = new Promise<void>(resolve => { stderr.once("close", resolve); stderr.once("end", resolve); });
 	const exited = new Promise<number | null>((resolve) => {
 		child.on("error", () => resolve(null));
 		// exit, not close: a helper still holding the pipe must not hold the import.
@@ -300,6 +338,9 @@ async function importArtifacts(docker: string, ref: string, dest: string, limits
 	const r = await importTar(child.stdout as NonNullable<typeof child.stdout>, dest, { maxBytes: limits.artifactBytes, maxEntries: limits.artifactEntries, budget });
 	if (r.refused) child.kill("SIGKILL");
 	const code = await exited;
+	const drainLimit = setTimeout(() => stderr.destroy(), 250); // a helper may have inherited the pipe
+	await drained;
+	clearTimeout(drainLimit);
 	clearTimeout(timer);
 	signal?.removeEventListener("abort", onStop);
 	const stopped = stopReason(signal);

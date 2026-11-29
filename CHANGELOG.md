@@ -6,6 +6,8 @@
   The runner and diff containers use container root only if a bind-mount write confirms it maps to the non-root host user.
   Each run pins its Docker endpoint, records the daemon ID and security options, and rechecks them before launching either container as `0:0`.
 
+- Fix missing grading artifacts on rootless Docker when the check and patch are mounted read-only. User-namespaced graders now write to a watched private mount, which is imported only after confirmed removal. Other daemons keep the existing tar import and report `docker cp` errors in `check.log`.
+
 ## 0.12.0
 
 Trial isolation: experiment trials run in containers by default. Build the runner image once per pi version with `pi-evals exp image build`.

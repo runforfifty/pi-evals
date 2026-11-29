@@ -3,8 +3,8 @@ import { join } from "node:path";
 import { dockerAsync } from "./container.ts";
 import { readDaemon } from "./daemon.ts";
 
-/** Bind-mounted trial files must belong to the caller, regardless of their UID inside the container. */
-export async function detectSandboxIdentity(docker: string, image: string, runDir: string, env: NodeJS.ProcessEnv) {
+/** Latch a stop if the verified backend behind a pinned endpoint changes. */
+export async function guardDaemon(docker: string, env: NodeJS.ProcessEnv) {
 	const { userns, daemon } = await readDaemon(docker, env);
 	const stop = new AbortController();
 	const checkDaemon = async (): Promise<string | undefined> => {
@@ -17,7 +17,13 @@ export async function detectSandboxIdentity(docker: string, image: string, runDi
 		}
 		return stop.signal.reason;
 	};
-	const verified = { userns, daemon, checkDaemon, signal: stop.signal };
+	return { userns, daemon, checkDaemon, signal: stop.signal };
+}
+
+/** Bind-mounted trial files must belong to the caller, regardless of their UID inside the container. */
+export async function detectSandboxIdentity(docker: string, image: string, runDir: string, env: NodeJS.ProcessEnv) {
+	const verified = await guardDaemon(docker, env);
+	const { userns, checkDaemon } = verified;
 	const uid = process.getuid?.();
 	const gid = process.getgid?.();
 	if (uid === undefined || gid === undefined || uid === 0) throw new Error("the trial sandbox requires a non-root host user with a known uid and gid");

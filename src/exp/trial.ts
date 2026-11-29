@@ -860,7 +860,7 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 		const exec = task.exec as NonNullable<Task["exec"]>;
 		if (sandboxRaw && !sandboxRaw.error && stopReason(spec.sandbox.stop)) sandboxRaw.error = stopReason(spec.sandbox.stop);
 		if (sandboxRaw && !sandboxRaw.error) {
-			const c = await runGrader({ image: exec.image, platform: exec.platform, workdir: exec.workdir, checkDir: join(task.dir, "check"), script: exec.check as string, patchDir: gradeIn, artifactDir: join(trialDir, "artifacts"), log: join(trialDir, "check.log"), timeoutS: task.check_timeout_s ?? 300, docker: spec.sandbox.docker, env: spec.sandbox.env, storageSize: spec.sandbox.storageSize, signal: spec.sandbox.stop, limits: spec.sandbox.limits, budget: spec.sandbox.budget, confirmMs: spec.sandbox.confirmMs });
+			const c = await runGrader({ bindArtifacts: spec.sandbox.user === "0:0" ? spec.sandbox.checkDaemon : undefined, image: exec.image, platform: exec.platform, workdir: exec.workdir, checkDir: join(task.dir, "check"), script: exec.check as string, patchDir: gradeIn, artifactDir: join(trialDir, "artifacts"), log: join(trialDir, "check.log"), timeoutS: task.check_timeout_s ?? 300, docker: spec.sandbox.docker, env: spec.sandbox.env, storageSize: spec.sandbox.storageSize, signal: spec.sandbox.stop, limits: spec.sandbox.limits, budget: spec.sandbox.budget, confirmMs: spec.sandbox.confirmMs });
 			raw.checkExit = c.exit;
 			raw.checkMs = c.ms;
 			if (c.refused) sandboxRaw.error = `grader refused: ${c.refused}`;

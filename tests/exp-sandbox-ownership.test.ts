@@ -18,7 +18,7 @@ test("real Docker: the runner can use its mounts and the diff can publish its pa
 		writeFileSync(join(task, "fixture", "file.txt"), "before\n");
 		writeFileSync(join(task, "prompt.md"), "Write the fixture.\n");
 		writeFileSync(join(task, "reference.patch"), "");
-		writeFileSync(join(task, "check", "grade.sh"), `grep -qxF '+after' "$EXP_PATCH"\n`);
+		writeFileSync(join(task, "check", "grade.sh"), `set -e\ngrep -qxF '+after' "$EXP_PATCH"\nprintf 'checked\\n' > "$EXP_ARTIFACT_DIR/result"\n`);
 		writeFileSync(join(task, "task.json"), JSON.stringify({ id: "owner", kind: "anchor", fixture: { dir: "fixture" }, reference: { patch: "reference.patch" }, timeout_min: 1, exec: { image, platform: arch() === "arm64" ? "linux/arm64" : "linux/amd64", workdir: "/tmp", check: "grade.sh" } }));
 		const pi = join(root, "fixture-pi");
 		writeFileSync(pi, `#!/bin/sh\nset -eu\ntest -r /exp/agent/auth.json\ntouch /exp/agent/owner-check\necho after > /work/file.txt\nprintf '%s\\n' '{"type":"session","version":3,"id":"s","cwd":"/work"}' '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}}}}' > /exp/session/s.jsonl\necho '{"type":"agent_end"}'\n`, { mode: 0o755 });
@@ -34,6 +34,7 @@ test("real Docker: the runner can use its mounts and the diff can publish its pa
 		const grade = JSON.parse(readFileSync(join(trial, "grade.json"), "utf8"));
 		assert.equal(grade.valid, true, grade.invalid);
 		assert.equal(grade.outcome, true);
+		assert.equal(readFileSync(join(trial, "artifacts/result"), "utf8"), "checked\n");
 		assert.match(readFileSync(join(trial, "diff.patch"), "utf8"), /^\+after$/m);
 		const opts: string[] = JSON.parse(execFileSync("docker", ["info", "-f", "{{json .SecurityOptions}}"], { encoding: "utf8" }));
 		const mode = opts.includes("name=rootless") ? "rootless" : opts.includes("name=userns") ? "remap" : "none";
