@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.12.0
+
+Trial isolation: experiment trials run in containers by default. Build the runner image once per pi version with `pi-evals exp image build`.
+
+Known limits:
+
+- No hard per-trial disk quota. The trial's writable mounts, Docker's storage and the host's free space are polled, and stopping on them is best effort. A trial can write a burst between two polls, and the stop is not guaranteed to land before the disk fills. In the worst case an eval fills the disk and the run stops.
+- Credentials are not leaked: a trial only ever holds a dummy token. A disk that fills during an OAuth refresh can still break the login, because pi rewrites `auth.json`; log in again.
+- `--unsafe-host`, the old host runner, works on macOS only. Dispatch suites, image-less tasks and screenshot tasks still need it.
+
+Changes:
 
 - Experiment trials run sandboxed by default. Each pi run gets a runner container (`pi-evals exp image build`) with no network, host home or `docker.sock`, and an env pi-evals writes. The trial's `auth.json` is a dummy. A host model proxy accepts only the codex responses path (SSE and WebSocket) with the trial's token, and swaps in the real credential from pi's ModelRuntime. An image task's `./run-in-image` goes through an exec broker that runs a fixed, network-less `docker run` of the task's `exec.image` on the argv. On macOS a relay container exposes the two loopback ports as sockets. `run.json` records `isolation`.
 - Host git in a trial's work tree runs with the fixture's `.git/config` and hooks restored, and with fsmonitor and hooks off. A check's env gets the same settings. The host env passed to checks and the Docker CLI is now an allow-list.

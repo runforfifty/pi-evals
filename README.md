@@ -168,6 +168,12 @@ Before any git runs in the work tree, the host puts back the fixture's `.git/con
 
 `--unsafe-host` runs trials the old way, on the host as you, with `auth.json` linked into the trial agent dir. It is refused off macOS and recorded in `run.json` as `isolation: {mode: "unsafe-host"}`. Dispatch suites and image-less tasks need it for now.
 
+**Known limits of the sandbox:**
+
+- There is no hard per-trial disk quota. Disk use is polled, and stopping a trial or the run on it is best effort: a trial can write a burst between two polls, and the stop may land only after the disk has filled.
+- Credentials are not leaked, but a disk that fills during an OAuth refresh can break the login.
+- `--unsafe-host` works on macOS only.
+
 #### Screenshots and the blind UI review
 
 The check and the screenshot step get `EXP_ARTIFACT_DIR`, the trial's `artifacts/` directory. A task whose `task.json` has `"screenshot": {"script": "screenshot.sh", "timeout_s": 900}` runs `check/screenshot.sh` after its check, in the same work dir; the script writes `$EXP_ARTIFACT_DIR/shot.png`. The trial records `screenshot: {ok, sha256, ms, exit}` in `grade.json`. The screenshot never changes the outcome: a build failure or a missing PNG is `ok: false`.
