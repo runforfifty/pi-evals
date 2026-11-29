@@ -15,7 +15,8 @@ import { DEFAULT_LIMITS, DEFAULT_MIN_FREE, DEFAULT_RUN_BUDGET, DiskBudget } from
 import { hostFreeBytes, watchDockerStorage } from "./sandbox/disk-watch.ts";
 import { detectStorageOpt, imageId, type Relay, runnerImageTag, startRelay, sweepStale } from "./sandbox/container.ts";
 import { type ExecBroker, startExecBroker } from "./sandbox/exec-broker.ts";
-import { detectSandboxIdentity, type UserNamespace } from "./sandbox/identity.ts";
+import { pinDockerEnv, type UserNamespace, type DaemonIdentity } from "./sandbox/daemon.ts";
+import { detectSandboxIdentity } from "./sandbox/identity.ts";
 import { defaultTransport, type Transport } from "./sandbox/listen.ts";
 import { type ModelProxy, piCredentials, type RealCredential, startModelProxy } from "./sandbox/model-proxy.ts";
 import { cleanEnv, gradeTrial, labEnv, runTrial, type TrialRecord, type TrialSandbox, trialDirOf } from "./trial.ts";
@@ -76,10 +77,10 @@ export interface RunMeta {
 	endedAt?: string;
 	stopped?: string;
 	/** Tasks rerun in this run after a task fix; the superseded trials stay in results.jsonl and as `<n>.prev-*` dirs. */
-	reruns?: { tasks: string[]; reason: string; at: string; suiteSha?: string; userns?: UserNamespace }[];
+	reruns?: { tasks: string[]; reason: string; at: string; suiteSha?: string; userns?: UserNamespace; daemon?: DaemonIdentity }[];
 	/** How trials were isolated: in a runner container (sandbox) or on the host as the user (unsafe-host). */
 	/** layer: how exec and grading containers' writable layers are bounded (a storage-opt size, or polled). */
-	isolation?: { mode: "container"; rev: number; image: string; imageId: string; transport: Transport; userns?: UserNamespace; layer?: "storage-opt" | "polled" } | { mode: "unsafe-host" };
+	isolation?: { mode: "container"; rev: number; image: string; imageId: string; transport: Transport; userns?: UserNamespace; daemon?: DaemonIdentity; layer?: "storage-opt" | "polled" } | { mode: "unsafe-host" };
 }
 
 /** Why --unsafe-host is refused here, or undefined: it runs trials as the user on the host, so only on the Mac. */
@@ -117,13 +118,17 @@ interface Sandbox {
 
 async function openSandbox(options: RunOptions, id: string, runDir: string): Promise<Sandbox> {
 	const docker = options.docker ?? "docker";
-	const env = cleanEnv();
+	const dockerEnv = cleanEnv();
+	for (const key of ["DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"]) {
+		if (process.env[key] !== undefined) dockerEnv[key] = process.env[key];
+	}
+	const env = await pinDockerEnv(docker, dockerEnv);
 	const hostPi = safe(() => execFileSync("pi", ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim());
 	const image = options.runnerImage ?? (hostPi ? runnerImageTag(hostPi) : undefined);
 	if (!image) throw new Error("no runner image: pass --runner-image, or install pi so its version names one");
-	const imgId = imageId(image, docker);
+	const imgId = imageId(image, docker, env);
 	if (!imgId) throw new Error(`runner image ${image} is missing: build it with \`pi-evals exp image build${options.runnerImage ? ` --tag ${image}` : ""}\``);
-	const { userns, user } = await detectSandboxIdentity(docker, image, runDir, env);
+	const { userns, user, daemon, checkDaemon, signal } = await detectSandboxIdentity(docker, image, runDir, env);
 	const pi = safe(() => execFileSync(docker, ["image", "inspect", "-f", '{{index .Config.Labels "pi-evals.pi-version"}}', image], { encoding: "utf8", env, stdio: ["ignore", "pipe", "ignore"] }).trim());
 	// What a crashed pi-evals left: each removal is checked, and anything Docker kept is reported.
 	const swept = sweepStale(docker, env);
@@ -140,6 +145,7 @@ async function openSandbox(options: RunOptions, id: string, runDir: string): Pro
 	// the run's stop signal: the run does not start, or every running runner, exec command, diff and grader is stopped
 	// and no further trial starts. Best effort: it is seen within one interval, and Docker takes its time to stop.
 	const storage = await watchDockerStorage({ docker, image, floorBytes: DEFAULT_MIN_FREE, env });
+	const stop = AbortSignal.any([storage.signal, signal]);
 	const refused = storage.reason();
 	if (refused) {
 		await storage.stop();
@@ -162,7 +168,7 @@ async function openSandbox(options: RunOptions, id: string, runDir: string): Pro
 	const close = () => settleAll([() => storage.stop(), () => proxy?.close(), () => broker?.close(), () => relay?.stop(), () => sockDir && rmSync(sockDir, { recursive: true, force: true })]);
 	try {
 		proxy = await startModelProxy({ listen: sockDir ? { kind: "unix", path: join(sockDir, "model.sock") } : { kind: "tcp" }, credentials, upstream: options.proxyUpstream, onEvent: log("proxy.jsonl") });
-		broker = await startExecBroker({ listen: sockDir ? { kind: "unix", path: join(sockDir, "exec.sock") } : { kind: "tcp" }, docker, env, onEvent: log("exec.jsonl"), storageSize, layerBytes: DEFAULT_LIMITS.layerBytes, layerPollMs: DEFAULT_LIMITS.layerPollMs, stop: storage.signal });
+		broker = await startExecBroker({ listen: sockDir ? { kind: "unix", path: join(sockDir, "exec.sock") } : { kind: "tcp" }, docker, env, onEvent: log("exec.jsonl"), storageSize, layerBytes: DEFAULT_LIMITS.layerBytes, layerPollMs: DEFAULT_LIMITS.layerPollMs, stop });
 		let sockets: TrialSandbox["sockets"];
 		if (sockDir) sockets = { kind: "dir", path: sockDir };
 		else {
@@ -171,8 +177,8 @@ async function openSandbox(options: RunOptions, id: string, runDir: string): Pro
 			sockets = { kind: "volume", name: relay.volume };
 		}
 		return {
-			trial: { runId: id, image, user, proxy, broker, sockets, docker, budget: new DiskBudget(options.runDiskBytes ?? DEFAULT_RUN_BUDGET), storageSize, minFreeBytes: DEFAULT_MIN_FREE, stop: storage.signal },
-			isolation: { mode: "container", rev: ISOLATION_REV, image, imageId: imgId, transport, userns, layer: storageSize ? "storage-opt" : "polled" },
+			trial: { runId: id, image, user, env, checkDaemon, proxy, broker, sockets, docker, budget: new DiskBudget(options.runDiskBytes ?? DEFAULT_RUN_BUDGET), storageSize, minFreeBytes: DEFAULT_MIN_FREE, stop },
+			isolation: { mode: "container", rev: ISOLATION_REV, image, imageId: imgId, transport, userns, daemon, layer: storageSize ? "storage-opt" : "polled" },
 			...(pi ? { pi } : {}),
 			close,
 		};
@@ -268,7 +274,7 @@ async function runWith(options: RunOptions, suite: Suite, tasks: Task[], id: str
 		// Runs from before the sandbox recorded no isolation: they ran on the host.
 		const mode = (m: RunMeta) => m.isolation?.mode ?? "unsafe-host";
 		if (mode(old) !== mode(meta)) throw new Error(`rerun must match run ${id}: it ran ${mode(old)}, this would run ${mode(meta)}`);
-		record = { ...old, tasks: [...new Set([...old.tasks, ...meta.tasks])], reruns: [...(old.reruns ?? []), { tasks: meta.tasks, reason: options.rerun, at: meta.startedAt, ...(meta.isolation?.mode === "container" ? { userns: meta.isolation.userns } : {}), ...(meta.suiteSha ? { suiteSha: meta.suiteSha } : {}) }] };
+		record = { ...old, tasks: [...new Set([...old.tasks, ...meta.tasks])], reruns: [...(old.reruns ?? []), { tasks: meta.tasks, reason: options.rerun, at: meta.startedAt, ...(meta.isolation?.mode === "container" ? { userns: meta.isolation.userns, daemon: meta.isolation.daemon } : {}), ...(meta.suiteSha ? { suiteSha: meta.suiteSha } : {}) }] };
 	}
 	writeFileSync(join(runDir, "run.json"), `${JSON.stringify(record, null, 2)}\n`);
 	const progress = options.onProgress ?? (() => {});

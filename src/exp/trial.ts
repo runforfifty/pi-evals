@@ -164,6 +164,9 @@ export interface TrialSandbox {
 	runId: string;
 	/** Container uid:gid verified at run startup for writes to host bind mounts. */
 	user: string;
+	/** Fixed Docker endpoint and a pre-launch check shared by every trial in the run. */
+	env: Readonly<NodeJS.ProcessEnv>;
+	checkDaemon(): Promise<string | undefined>;
 	/** The runner image the trial container runs. */
 	image: string;
 	proxy: ModelProxy;
@@ -639,7 +642,8 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 	};
 	// The runner now running, so a halt (disk watcher, the run's stop) can stop it as the deadline does.
 	let current: { cidfile: string; name: string } | undefined;
-	const env = cleanEnv();
+	const env = sb.env;
+	let daemonError: string | undefined;
 	const halt = new AbortController();
 	const stopRunner = () => {
 		if (current) void dockerAsync(docker, ["rm", "-f", cidOf(current.cidfile) ?? current.name], { env, timeoutMs: 30_000 });
@@ -678,9 +682,11 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 			const one = `${name}${suffix}`;
 			const cidfile = join(t.box, `runner${suffix}.cid`);
 			const d = trialDockerArgs({ ...c, name: one, cidfile }, piArgv);
+			daemonError = await sb.checkDaemon();
+			if (daemonError || halt.signal.aborted || sb.stop?.aborted) return { exit: null, signal: null, timedOut: false };
 			current = { cidfile, name: one };
 			try {
-				return await runAgent(docker, d.args, t.workDir, cleanEnv(d.env), t.trialDir, Math.max(0, deadline - Date.now()), suffix, () => {
+				return await runAgent(docker, d.args, t.workDir, { ...env, ...d.env }, t.trialDir, Math.max(0, deadline - Date.now()), suffix, () => {
 					void revokeAll();
 					void dockerAsync(docker, ["rm", "-f", cidOf(cidfile) ?? one], { env, timeoutMs: 30_000 });
 				}, { eventBytes: limits.eventBytes, stderrBytes: limits.stderrBytes, budget: sb.budget, halt: halt.signal });
@@ -708,10 +714,11 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 		// The containers are gone: one last measure catches a trial that wrote past its cap between two polls. A runner
 		// Docker did not confirm gone may still write: its mounts are left alone for the later cleanup.
 		const fin = stopped ? await disk.finish() : (await disk.stop(), { over: undefined as string | undefined, growth: disk.growth() });
+		const refused = daemonError ?? stopReason(sb.stop);
 		const error = !stopped
 			? "runner not confirmed stopped by Docker; the work tree was not read or graded"
-			: stopReason(sb.stop)
-				? (stopReason(sb.stop) as string)
+			: refused
+				? refused
 				: fin.over
 				? fin.over
 				: rv && !rv.confirmed
@@ -823,7 +830,8 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 		if (sandboxRaw && !sandboxRaw.error && stopReason(spec.sandbox.stop)) sandboxRaw.error = stopReason(spec.sandbox.stop);
 		if (sandboxRaw?.stopped && !sandboxRaw.error) {
 			restoreGitMeta(workDir, fixture);
-			const d = await diffInContainer({ image: spec.sandbox.image, user: spec.sandbox.user, workDir, outDir: join(box, "diff-out"), fixtureHead, docker: spec.sandbox.docker, env: cleanEnv(), maxPatchBytes: spec.sandbox.limits?.patchBytes, budget: spec.sandbox.budget, confirmMs: spec.sandbox.confirmMs, signal: spec.sandbox.stop });
+			const refusal = await spec.sandbox.checkDaemon();
+			const d = refusal ? { error: refusal } : await diffInContainer({ image: spec.sandbox.image, user: spec.sandbox.user, workDir, outDir: join(box, "diff-out"), fixtureHead, docker: spec.sandbox.docker, env: spec.sandbox.env, maxPatchBytes: spec.sandbox.limits?.patchBytes, budget: spec.sandbox.budget, confirmMs: spec.sandbox.confirmMs, signal: spec.sandbox.stop });
 			if ("error" in d) sandboxRaw.error = d.error;
 			else {
 				dirty = d.dirty;
@@ -852,7 +860,7 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 		const exec = task.exec as NonNullable<Task["exec"]>;
 		if (sandboxRaw && !sandboxRaw.error && stopReason(spec.sandbox.stop)) sandboxRaw.error = stopReason(spec.sandbox.stop);
 		if (sandboxRaw && !sandboxRaw.error) {
-			const c = await runGrader({ image: exec.image, platform: exec.platform, workdir: exec.workdir, checkDir: join(task.dir, "check"), script: exec.check as string, patchDir: gradeIn, artifactDir: join(trialDir, "artifacts"), log: join(trialDir, "check.log"), timeoutS: task.check_timeout_s ?? 300, docker: spec.sandbox.docker, env: cleanEnv(), storageSize: spec.sandbox.storageSize, signal: spec.sandbox.stop, limits: spec.sandbox.limits, budget: spec.sandbox.budget, confirmMs: spec.sandbox.confirmMs });
+			const c = await runGrader({ image: exec.image, platform: exec.platform, workdir: exec.workdir, checkDir: join(task.dir, "check"), script: exec.check as string, patchDir: gradeIn, artifactDir: join(trialDir, "artifacts"), log: join(trialDir, "check.log"), timeoutS: task.check_timeout_s ?? 300, docker: spec.sandbox.docker, env: spec.sandbox.env, storageSize: spec.sandbox.storageSize, signal: spec.sandbox.stop, limits: spec.sandbox.limits, budget: spec.sandbox.budget, confirmMs: spec.sandbox.confirmMs });
 			raw.checkExit = c.exit;
 			raw.checkMs = c.ms;
 			if (c.refused) sandboxRaw.error = `grader refused: ${c.refused}`;

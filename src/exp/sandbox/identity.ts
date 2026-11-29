@@ -1,29 +1,34 @@
 import { lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { dockerAsync } from "./container.ts";
-
-export type UserNamespace = "rootless" | "remap" | "none";
+import { readDaemon } from "./daemon.ts";
 
 /** Bind-mounted trial files must belong to the caller, regardless of their UID inside the container. */
 export async function detectSandboxIdentity(docker: string, image: string, runDir: string, env: NodeJS.ProcessEnv) {
-	const info = await dockerAsync(docker, ["info", "--format", "{{json .SecurityOptions}}"], { env });
-	if (info.status !== 0) throw new Error(`cannot read Docker SecurityOptions: ${info.stderr.trim() || "docker info failed"}`);
-	let opts: unknown;
-	try { opts = JSON.parse(info.stdout); } catch { /* handled below */ }
-	if (!Array.isArray(opts) || !opts.every((s: unknown) => typeof s === "string" && s.length > 0)) {
-		throw new Error("cannot read Docker SecurityOptions: expected an array of option strings");
-	}
-	const names = new Set((opts as string[]).flatMap(s => s.split(",")));
-	const userns: UserNamespace = names.has("name=rootless") ? "rootless" : names.has("name=userns") ? "remap" : "none";
+	const { userns, daemon } = await readDaemon(docker, env);
+	const stop = new AbortController();
+	const checkDaemon = async (): Promise<string | undefined> => {
+		if (userns === "none") return;
+		if (!stop.signal.aborted) {
+			try {
+				const current = await readDaemon(docker, env);
+				if (JSON.stringify(current.daemon) !== JSON.stringify(daemon)) stop.abort("Docker daemon identity changed; refusing container 0:0");
+			} catch { stop.abort("cannot verify Docker daemon identity; refusing container 0:0"); }
+		}
+		return stop.signal.reason;
+	};
+	const verified = { userns, daemon, checkDaemon, signal: stop.signal };
 	const uid = process.getuid?.();
 	const gid = process.getgid?.();
 	if (uid === undefined || gid === undefined || uid === 0) throw new Error("the trial sandbox requires a non-root host user with a known uid and gid");
-	if (userns === "none") return { userns, user: `${uid}:${gid}` };
+	if (userns === "none") return { ...verified, user: `${uid}:${gid}` };
 
 	// A rootful userns-remap daemon usually maps zero to a subordinate uid, NOT to its caller.
 	// A private directory tests the actual bind mount without changing permissions or touching trial data.
 	const dir = mkdtempSync(join(runDir, ".owner-"));
 	try {
+		const refusal = await checkDaemon();
+		if (refusal) throw new Error(refusal);
 		const r = await dockerAsync(docker, ["run", "--rm", "--network", "none", "--log-driver", "none", "--user", "0:0", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--pids-limit", "16", "--memory", "64m", "-v", `${dir}:/probe`, "--entrypoint", "touch", image, "/probe/owner"], { env });
 		const owner = lstatSync(join(dir, "owner"), { throwIfNoEntry: false });
 		if (r.status !== 0 || !owner?.isFile() || owner.uid !== uid) {
@@ -32,5 +37,5 @@ export async function detectSandboxIdentity(docker: string, image: string, runDi
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
-	return { userns, user: "0:0" };
+	return { ...verified, user: "0:0" };
 }

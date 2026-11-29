@@ -35,7 +35,7 @@ function suite(task: Record<string, unknown> = {}) {
 const fakeSandbox = (docker: string, over: Record<string, unknown> = {}) =>
 	({
 		runId: "r",
-		user: "501:20",
+		user: "501:20", env: { PATH: process.env.PATH }, checkDaemon: async () => undefined,
 		image: "runner:1",
 		docker,
 		confirmMs: 800,

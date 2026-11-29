@@ -34,8 +34,8 @@ export function runnerContext(): string {
 	return existsSync(join(near, "Dockerfile")) ? near : resolve(here, "..", "..", "..", "src", "exp", "sandbox", "runner");
 }
 
-export function imageId(tag: string, docker = "docker"): string | undefined {
-	const r = spawnSync(docker, ["image", "inspect", "-f", "{{.Id}}", tag], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+export function imageId(tag: string, docker = "docker", env?: NodeJS.ProcessEnv): string | undefined {
+	const r = spawnSync(docker, ["image", "inspect", "-f", "{{.Id}}", tag], { env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
 	return r.status === 0 ? r.stdout.trim() : undefined;
 }
 

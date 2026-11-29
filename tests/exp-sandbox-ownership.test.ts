@@ -37,7 +37,9 @@ test("real Docker: the runner can use its mounts and the diff can publish its pa
 		assert.match(readFileSync(join(trial, "diff.patch"), "utf8"), /^\+after$/m);
 		const opts: string[] = JSON.parse(execFileSync("docker", ["info", "-f", "{{json .SecurityOptions}}"], { encoding: "utf8" }));
 		const mode = opts.includes("name=rootless") ? "rootless" : opts.includes("name=userns") ? "remap" : "none";
-		assert.equal(JSON.parse(readFileSync(join(run, "run.json"), "utf8")).isolation.userns, mode);
+		const { isolation } = JSON.parse(readFileSync(join(run, "run.json"), "utf8"));
+		assert.equal(isolation.userns, mode);
+		assert.deepEqual(isolation.daemon, { id: execFileSync("docker", ["info", "-f", "{{.ID}}"], { encoding: "utf8" }).trim(), securityOptions: [...opts].sort() });
 		const argv: string[] = JSON.parse(readFileSync(join(trial, "command.json"), "utf8")).args;
 		assert.equal(argv[argv.indexOf("--user") + 1], mode === "none" ? `${process.getuid!()}:${process.getgid!()}` : "0:0");
 	} finally {

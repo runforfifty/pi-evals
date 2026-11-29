@@ -88,7 +88,7 @@ test("ISO-09: a sandboxed trial gives its exec token the trial's absolute deadli
 	let target: { deadline?: number } | undefined;
 	const sandbox = {
 		runId: "r",
-		user: "501:20",
+		user: "501:20", env: { PATH: process.env.PATH }, checkDaemon: async () => undefined,
 		image: "runner:1",
 		docker: d.bin,
 		confirmMs: 1000,

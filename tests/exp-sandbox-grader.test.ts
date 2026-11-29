@@ -105,7 +105,7 @@ test("ISO-03: a runner Docker cannot confirm stopped makes the trial invalid; no
 	const docker = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { sessionOnRun: true });
 	const sandbox: TrialSandbox = {
 		runId: "r",
-		user: "501:20",
+		user: "501:20", env: { PATH: process.env.PATH }, checkDaemon: async () => undefined,
 		image: "runner:1",
 		docker: docker.bin,
 		confirmMs: 500,

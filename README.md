@@ -154,7 +154,9 @@ The model's shell is the trial's shell, and a task repository may carry a prompt
 On rootless Docker or a daemon with `userns-remap`, they use container `0:0` only after a test write to a private bind mount produces a file owned by your non-root host UID.
 A typical `userns-remap` setup maps container root to a subordinate UID instead; pi-evals refuses that mapping rather than changing mount permissions.
 The run also stops before any trial if Docker's security options cannot be read or you start pi-evals as host root.
-`run.json` records `isolation.userns` as `rootless`, `remap`, or `none`.
+pi-evals fixes the Docker endpoint at startup and rechecks the daemon ID and security options before each `0:0` launch. If either changes or the check fails, the run stops.
+`run.json` records `isolation.userns` (`rootless`, `remap`, or `none`) and `isolation.daemon` (ID and security options).
+`--rerun` preserves the original isolation record and writes the new values to `reruns[].userns` and `reruns[].daemon`. Older runs may have no top-level namespace field.
 Exec, grader, relay and disk probes keep their image's default user.
 
 The trial's `auth.json` is a dummy OAuth credential: a token per trial that only the **model proxy** accepts. The proxy runs on the host, one per run. It allows only `POST /backend-api/codex/responses` (SSE) and a WebSocket upgrade of that path, and refuses a wrong token before reading the body. It swaps the dummy `Authorization` and `chatgpt-account-id` for the real ones from pi's ModelRuntime, which refreshes OAuth under pi's lock, and caps a trial at 400 requests. `--auth` picks the `auth.json` it reads. Requests go in `<run>/proxy.jsonl`, with no header values.

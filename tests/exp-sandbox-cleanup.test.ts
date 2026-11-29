@@ -49,7 +49,7 @@ function suite(task: Record<string, unknown> = {}) {
 const fakeSandbox = (docker: string, over: Record<string, unknown> = {}) =>
 	({
 		runId: "r",
-		user: "501:20",
+		user: "501:20", env: { PATH: process.env.PATH }, checkDaemon: async () => undefined,
 		image: "runner:1",
 		docker,
 		confirmMs: 800,
@@ -98,6 +98,18 @@ test("runner and diff both receive the run's verified bind-mount identity", asyn
 		for (const c of calls) assert.ok(c.includes(` --user ${user} `));
 	}
 });
+
+for (const stage of ["runner", "diff"]) {
+	test(`after the ownership probe, a different daemon refuses the ${stage} before docker run`, async () => {
+		const { s, fixture } = suite();
+		const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { quick: true });
+		let checks = 0;
+		const sandbox = fakeSandbox(d.bin, { user: "0:0", checkDaemon: async () => ++checks >= (stage === "runner" ? 1 : 2) ? "Docker daemon identity changed" : undefined });
+		const record = await runTrial({ tmpRoot: tempRoot, suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir: mkdtempSync(join(tempRoot, "run-")), fixture, sandbox });
+		assert.match(record.invalid ?? "", /Docker daemon identity changed/);
+		assert.equal(d.calls().filter(c => c.startsWith("run ")).length, stage === "runner" ? 0 : 1);
+	});
+}
 
 // --- ISO-17 (trial level) ----------------------------------------------------------------------------------------
 
