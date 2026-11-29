@@ -70,7 +70,8 @@ test("userns: disk watch stops a running grader with an oversized artifact mount
 });
 
 test("userns: live unreadable subtree is unknown usage, never zero", async t => {
-	const f = fixture(t, `mkdir "$A/private"; dd if=/dev/zero of="$A/private/full" bs=65536 count=1 2>/dev/null; chmod 000 "$A/private"; sleep 2`);
+	// Write via an already-open file only after chmod: the watcher must never see a readable over-cap tree.
+	const f = fixture(t, `mkdir "$A/private"; exec 3>"$A/private/full"; chmod 000 "$A/private"; dd if=/dev/zero bs=65536 count=1 >&3 2>/dev/null; exec 3>&-; sleep 2`);
 	const r = await f.run(true, { artifactBytes: 32768, diskPollMs: 75 });
 	assert.match(r.refused ?? "", /cannot measure|unreadable/);
 	assert.match(f.calls(), /^kill cid$/m);
