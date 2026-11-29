@@ -35,10 +35,11 @@ export interface Task {
 	screenshot?: { script: string; timeout_s?: number };
 	/**
 	 * An image task: `./run-in-image` in a sandboxed trial runs its argv in a fresh, network-less container of this
-	 * image, the work tree copied over `workdir` (default /app). Required for a non-should_not task in a sandboxed run,
-	 * whose check must then grade in a container too.
+	 * image, the work tree copied over `workdir` (default /app). `check` names a script in check/ that grades in a fresh,
+	 * network-less container of the same image, from the trial's patch alone (`$EXP_PATCH`, `$EXP_CHECK_DIR`,
+	 * `$EXP_ARTIFACT_DIR`). A sandboxed run requires both for every task that is not should_not.
 	 */
-	exec?: { image: string; workdir?: string; platform?: string };
+	exec?: { image: string; workdir?: string; platform?: string; check?: string };
 	prompt: string;
 }
 
@@ -132,13 +133,15 @@ export function loadTask(dir: string): Task {
 		if (!raw.facts?.length || !raw.reference?.answer) throw new Error(`${where}: a should_not task needs facts and reference.answer`);
 	} else {
 		if (!raw.reference?.patch) throw new Error(`${where}: reference.patch is required`);
-		if (!existsSync(join(dir, "check", "check.sh"))) throw new Error(`${dir}: check/check.sh is required`);
+		if (!raw.exec?.check && !existsSync(join(dir, "check", "check.sh"))) throw new Error(`${dir}: check/check.sh (or exec.check) is required`);
 	}
 	if (raw.exec !== undefined) {
 		const e = raw.exec as { image?: unknown; workdir?: unknown; platform?: unknown };
 		if (typeof e.image !== "string" || !e.image) throw new Error(`${where}: exec.image must name a Docker image`);
 		if (e.workdir !== undefined && (typeof e.workdir !== "string" || !e.workdir.startsWith("/"))) throw new Error(`${where}: exec.workdir must be an absolute path`);
 		if (e.platform !== undefined && typeof e.platform !== "string") throw new Error(`${where}: exec.platform must be a string`);
+		const c = (raw.exec as { check?: unknown }).check;
+		if (c !== undefined && (typeof c !== "string" || !/^[A-Za-z0-9_.-]+$/.test(c) || c.startsWith(".") || !existsSync(join(dir, "check", c)))) throw new Error(`${where}: exec.check must name a script file in check/`);
 	}
 	if (raw.screenshot) {
 		if (raw.kind === "should_not") throw new Error(`${where}: a should_not task cannot take a screenshot`);

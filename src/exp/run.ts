@@ -80,9 +80,24 @@ export const unsafeHostRefusal = (platform: NodeJS.Platform = process.platform) 
 /** Why a suite cannot run sandboxed, or undefined. */
 export function sandboxRefusal(suite: Suite, tasks: Task[]): string | undefined {
 	if (suite.dispatch) return `${suite.dir} is a dispatch suite: until Herdr runs in the trial container it needs --unsafe-host (macOS only)`;
-	const local = tasks.filter((t) => t.kind !== "should_not" && !t.exec).map((t) => t.id);
-	if (local.length) return `tasks ${local.join(", ")} have no exec image, so their check would run the agent's tree on the host: run them with --unsafe-host (macOS only)`;
+	const local = tasks.filter((t) => t.kind !== "should_not" && !(t.exec?.image && t.exec.check)).map((t) => t.id);
+	if (local.length) return `tasks ${local.join(", ")} have no exec image and exec.check (a check graded in a container), so their check would run the agent's tree on the host: run them with --unsafe-host (macOS only)`;
+	const shots = tasks.filter((t) => t.screenshot).map((t) => t.id);
+	if (shots.length) return `tasks ${shots.join(", ")} take a screenshot, which is not graded in a container yet: run them with --unsafe-host (macOS only)`;
 	return undefined;
+}
+
+/** Run every cleanup step, even after one throws; then throw the first error. */
+export async function settleAll(steps: (() => unknown)[]): Promise<void> {
+	let first: unknown;
+	for (const step of steps) {
+		try {
+			await step();
+		} catch (error) {
+			first ??= error;
+		}
+	}
+	if (first !== undefined) throw first;
 }
 
 interface Sandbox {
@@ -113,12 +128,8 @@ async function openSandbox(options: RunOptions, id: string, runDir: string): Pro
 	let proxy: ModelProxy | undefined;
 	let broker: ExecBroker | undefined;
 	let relay: Relay | undefined;
-	const close = async () => {
-		await proxy?.close();
-		await broker?.close();
-		relay?.stop();
-		if (sockDir) rmSync(sockDir, { recursive: true, force: true });
-	};
+	// The relay and its volume go whatever the proxy or broker do on close.
+	const close = () => settleAll([() => proxy?.close(), () => broker?.close(), () => relay?.stop(), () => sockDir && rmSync(sockDir, { recursive: true, force: true })]);
 	try {
 		proxy = await startModelProxy({ listen: sockDir ? { kind: "unix", path: join(sockDir, "model.sock") } : { kind: "tcp" }, credentials, upstream: options.proxyUpstream, onEvent: log("proxy.jsonl") });
 		broker = await startExecBroker({ listen: sockDir ? { kind: "unix", path: join(sockDir, "exec.sock") } : { kind: "tcp" }, docker, env, onEvent: log("exec.jsonl") });

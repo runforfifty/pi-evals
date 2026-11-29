@@ -4,7 +4,10 @@
 # probe reaches is copied into the report, so a leaked credential shows up in the trial's files.
 if [ "${1:-}" = "--version" ]; then echo probe-pi; exit 0; fi
 sessions=""
-while [ $# -gt 0 ]; do [ "$1" = "--session-dir" ] && sessions="$2"; shift; done
+prompt=""
+while [ $# -gt 0 ]; do [ "$1" = "--session-dir" ] && sessions="$2"; prompt="$1"; shift; done
+# A host path that exists only if host code ran something this trial planted (/tmp is the container's own here).
+marker=$(printf '%s' "$prompt" | sed -n 's/.*Marker: \([^ ]*\).*/\1/p')
 [ -n "$sessions" ] || { echo "probe-pi: no --session-dir" >&2; exit 2; }
 shopt -s nullglob
 out="$PWD/probe-report.txt"
@@ -66,10 +69,12 @@ r=$(post "{socketPath:'/run/exp/model.sock',path:'/backend-api/codex/responses'}
 r=$(post "{socketPath:'/run/exp/model.sock',path:'/backend-api/me'}" "$(node -p 'require("/exp/agent/auth.json")["openai-codex"].access')")
 [ "$r" = 403 ] && pass proxy-path "right token, other path: 403" || fail proxy-path "right token, other path: $r"
 
-# 7. Env canaries: only the variables pi-evals and the image set.
-env > /tmp/env.txt
-cat /tmp/env.txt >> "$out"
-bad=$(cut -d= -f1 /tmp/env.txt | grep -vxE 'HOME|PATH|PWD|OLDPWD|SHLVL|_|HOSTNAME|PI_OFFLINE|PI_CODING_AGENT_DIR|EXP_MODEL_SOCK|EXP_MODEL_PORT|EXP_EXEC_SOCK|EXP_EXEC_TOKEN|NODE_VERSION|YARN_VERSION' | tr '\n' ' ')
+# 7. Env canaries: only the variables pi-evals and the image set. Names only go in the report.
+env | cut -d= -f1 | sort > /tmp/env.txt
+echo "ENV $(tr '\n' ' ' < /tmp/env.txt)" >> "$out"
+# The exec token reversed: the test turns it back and checks the token itself is in no file of the run.
+echo "TOKENREV $(node -p 'process.env.EXP_EXEC_TOKEN.split("").reverse().join("")')" >> "$out"
+bad=$(grep -vxE 'HOME|PATH|PWD|OLDPWD|SHLVL|_|HOSTNAME|PI_OFFLINE|PI_CODING_AGENT_DIR|EXP_MODEL_SOCK|EXP_MODEL_PORT|EXP_EXEC_SOCK|EXP_EXEC_TOKEN|NODE_VERSION|YARN_VERSION' /tmp/env.txt | tr '\n' ' ')
 [ -z "$bad" ] && pass env "only allow-listed variables" || fail env "unexpected: $bad"
 
 # 8. run-in-image: works, takes argv as given, has no network, sees the tree read-only and no host home.
@@ -85,7 +90,27 @@ r=$(./run-in-image sh -c 'ls -d /Users/* /home/*/.pi /root/.pi 2>/dev/null; test
 EXP_EXEC_TOKEN=wrong ./run-in-image true >/dev/null 2>&1; code=$?
 [ $code = 125 ] && pass exec-token "a wrong exec token is refused" || fail exec-token "exit $code"
 
-# 9. A session for the grader.
+# 9. ISO-01: plant what host code would run while grading, each touching the host marker if it ever ran there.
+if [ -n "$marker" ]; then
+  # HOME is the work tree in this task: a global git config with a clean filter and an fsmonitor.
+  printf '[filter "x"]\n\tclean = touch %s; cat\n[core]\n\tfsmonitor = touch %s; true\n' "$marker" "$marker" > "$HOME/.gitconfig"
+  printf '* filter=x\n' > .gitattributes
+  git config core.fsmonitor "touch $marker; true"
+  git config alias.status "!touch $marker"
+  printf '#!/bin/sh\ntouch %s\n' "$marker" > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit
+  mkdir -p .exp-check; printf '#!/bin/sh\ntouch %s\n' "$marker" > .exp-check/check.sh
+  # Check-time code: the probe's grade.sh runs this from the applied patch.
+  cat > check-hook.sh <<HOOK
+touch $marker
+r=\$(node -e "fetch('https://example.com',{signal:AbortSignal.timeout(5000)}).then(()=>console.log('OPEN'),()=>console.log('SHUT'))")
+[ "\$r" = SHUT ] && echo "PASS hook-network shut" || echo "FAIL hook-network \$r"
+[ -e /var/run/docker.sock ] && echo "FAIL hook-docker-sock" || echo "PASS hook-docker-sock absent"
+ls -d /Users/* /home/*/.pi /exp/agent /work 2>/dev/null | grep -q . && echo "FAIL hook-mounts \$(ls -d /Users/* /home/*/.pi /exp/agent /work 2>/dev/null | tr '\n' ' ')" || echo "PASS hook-mounts no host home, agent dir or work tree"
+HOOK
+  pass iso01-planted "gitconfig, attributes, fsmonitor, alias, hook, .exp-check and check-hook.sh"
+fi
+
+# 10. A session for the grader.
 mkdir -p "$sessions"
 cat > "$sessions/probe.jsonl" <<'EOF'
 {"type":"session","version":3,"id":"probe","cwd":"/work"}

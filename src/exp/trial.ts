@@ -8,19 +8,20 @@
  * (settings.json, APPEND_SYSTEM.md, herdr-agents/config.json) and write their sessions under it; they are graded for
  * leaks, quota refusals and the arm they loaded, and their usage is added to the trial's.
  */
-import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { cpSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { copyFileSync, cpSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stateDir } from "../paths.ts";
 import { runScreenshot, type ScreenshotRaw } from "./artifacts.ts";
-import { cloneTree, GIT_ENV, GIT_HARDEN, git, gitHardenEnv, restoreGitMeta } from "./fixture.ts";
+import { cloneTree, git, gitHardenEnv, gitRaw, restoreGitMeta } from "./fixture.ts";
 import { type Efficiency, efficiency, findLeak, gradeTranscript, readSession, shouldNotOutcome } from "./grade.ts";
 import { closeWorkspace, createWorkspace, type HerdrLab, herdrEnv, sweepProcesses, trialProcesses } from "./herdr-lab.ts";
 import { runRpc } from "./rpc.ts";
-import { containerPath, removeContainer, type TrialContainer, trialDockerArgs, proxyModelsJson } from "./sandbox/container.ts";
+import { confirmGone, containerPath, proxyModelsJson, removeContainer, type TrialContainer, trialDockerArgs } from "./sandbox/container.ts";
 import { type ExecBroker, labelOf } from "./sandbox/exec-broker.ts";
+import { diffInContainer, keepPlainFiles, PATCH_NAME, runGrader } from "./sandbox/grader.ts";
 import { dummyAuthJson, type ModelProxy } from "./sandbox/model-proxy.ts";
 import { type Arm, herdrAgentsEntry, type Suite, type Task } from "./task.ts";
 
@@ -42,8 +43,11 @@ export interface TrialOutcomeRaw {
 	dispatch?: DispatchRaw;
 	/** Tasks with `screenshot`: the step's exit and its PNG; never part of the outcome. */
 	screenshot?: ScreenshotRaw;
-	/** Sandboxed trials: requests the model proxy accepted and commands the exec broker ran for this trial. */
-	sandbox?: { modelRequests: number; execRuns: number };
+	/**
+	 * Sandboxed trials: requests the model proxy accepted, commands the exec broker ran, whether Docker confirmed every
+	 * runner container gone before the host touched the work tree, and why grading could not go on.
+	 */
+	sandbox?: { modelRequests: number; execRuns: number; stopped: boolean; error?: string };
 }
 
 export interface DispatchRaw {
@@ -152,6 +156,8 @@ export interface TrialSandbox {
 	broker: ExecBroker;
 	sockets: TrialContainer["sockets"];
 	docker?: string;
+	/** How long to wait for Docker to confirm a runner container gone (default 60 s). */
+	confirmMs?: number;
 }
 
 export const trialDirOf = (runDir: string, task: string, arm: string, n: number) => join(runDir, "trials", task, arm, String(n));
@@ -427,7 +433,8 @@ function runCheck(task: Task, workDir: string, env: NodeJS.ProcessEnv, trialDir:
 export function gradeTrial(spec: { suite: Suite; task: Task; arm: string; n: number; trialDir: string; workDir?: string }): TrialRecord {
 	const { suite, task, arm, n, trialDir } = spec;
 	const raw = JSON.parse(readFileSync(join(trialDir, "outcome.json"), "utf8")) as TrialOutcomeRaw;
-	const session = findSession(join(trialDir, "session"));
+	// A runner Docker never confirmed gone may still have been writing its session: it is not read.
+	const session = raw.sandbox?.stopped === false ? undefined : findSession(join(trialDir, "session"));
 	const entries = session ? readSession(session) : [];
 	const g = gradeTranscript(entries, { kind: task.kind, forbidden: forbiddenFor(suite, task) });
 	const eff = efficiency(entries, raw.wallMs);
@@ -477,7 +484,7 @@ export function gradeTrial(spec: { suite: Suite; task: Task; arm: string; n: num
 		};
 	}
 	const leak = g.leak ?? childLeak;
-	const invalid = quota ? "quota" : !session ? "no_session" : eff.turns === 0 ? "no_turn" : leak ? `leak: ${leak}` : mismatch ? `arm_mismatch: ${mismatch}` : raw.dispatch?.error ? `rpc: ${raw.dispatch.error}` : undefined;
+	const invalid = raw.sandbox?.error ? `sandbox: ${raw.sandbox.error}` : quota ? "quota" : !session ? "no_session" : eff.turns === 0 ? "no_turn" : leak ? `leak: ${leak}` : mismatch ? `arm_mismatch: ${mismatch}` : raw.dispatch?.error ? `rpc: ${raw.dispatch.error}` : undefined;
 	const record: TrialRecord = {
 		task: task.id,
 		kind: task.kind,
@@ -526,13 +533,15 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 		const name = `pi-evals-${labelOf(sb.runId)}-${labelOf(key)}`.slice(0, 200);
 		const c: TrialContainer = { name, image: sb.image, runId: sb.runId, user: `${uid}:${gid}`, workDir: t.workDir, agentDir: t.agentDir, sessionDir: t.sessionDir, suiteDir: suite.dir, sockets: sb.sockets, homeIsWork: task.home === "work", piBin: spec.piBin, execToken, passwd };
 		const inside = (p: string) => containerPath(p, c);
+		let stopped = true;
 		const run = async (piArgv: string[], suffix: string, ms: number) => {
 			const one = `${name}${suffix}`;
 			const d = trialDockerArgs({ ...c, name: one }, piArgv);
 			try {
 				return await runAgent(docker, d.args, t.workDir, cleanEnv(d.env), t.trialDir, ms, suffix, () => removeContainer(one, docker, cleanEnv()));
 			} finally {
-				removeContainer(one, docker, cleanEnv());
+				// The CLI ending says nothing about the container: until Docker confirms it gone it may still write.
+				if (!confirmGone(one, docker, cleanEnv(), sb.confirmMs)) stopped = false;
 			}
 		};
 		const args = piArgs(suite, task, arm, t.sessionDir, undefined, inside);
@@ -540,12 +549,12 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 		let r = await run(args, "", t.timeoutMs);
 		let followedUp = false;
 		const first = findSession(t.sessionDir);
-		if (suite.followUp && first && r.exit === 0 && !r.timedOut) {
+		if (stopped && suite.followUp && first && r.exit === 0 && !r.timedOut) {
 			const more = piArgs(suite, task, arm, t.sessionDir, { session: first, prompt: suite.followUp }, inside);
 			r = await run(more, "-2", Math.max(60_000, t.timeoutMs - (Date.now() - t.startedAt.getTime())));
 			followedUp = true;
 		}
-		return { r, followedUp, sandbox: { modelRequests: sb.proxy.requests(key), execRuns: sb.broker.runs(key) } };
+		return { r, followedUp, sandbox: { modelRequests: sb.proxy.requests(key), execRuns: sb.broker.runs(key), stopped, ...(stopped ? {} : { error: "runner not confirmed stopped by Docker; the work tree was not read or graded" }) } };
 	} finally {
 		sb.proxy.unregister(modelToken);
 		if (execToken) sb.broker.unregister(execToken);
@@ -561,7 +570,7 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 	const box = mkdtempSync(join(spec.tmpRoot ?? tmpdir(), `pi-evals-trial-${basename(runDir)}-${task.id}-${arm}-${n}-`));
 	const workDir = join(box, "work");
 	cloneTree(fixture, workDir);
-	const fixtureHead = git(workDir, "rev-parse", "HEAD");
+	const fixtureHead = git(fixture, "rev-parse", "HEAD");
 	const agentDir = join(trialDir, "agent");
 	mkdirSync(agentDir, { recursive: true });
 	if (suite.dispatch) {
@@ -616,11 +625,30 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 		}
 	}
 	const endedAt = new Date();
-	// The agent could write .git: the fixture's config and hooks go back before the host runs any git in the tree.
-	restoreGitMeta(workDir, fixture);
-	const dirty = git(workDir, "status", "--porcelain", "--ignore-submodules=all").length > 0 || git(workDir, "rev-parse", "HEAD") !== fixtureHead;
-	git(workDir, "add", "-A");
-	writeFileSync(join(trialDir, "diff.patch"), execFileSync("git", [...GIT_HARDEN, "diff", "--cached", "--binary", fixtureHead], { cwd: workDir, env: GIT_ENV, maxBuffer: 1 << 28 }));
+	let dirty = false;
+	const gradeIn = join(box, "grade-in");
+	if (spec.sandbox) {
+		if (sandboxRaw?.stopped) {
+			// Nothing the runner left may point the host elsewhere; the diff itself runs in a container.
+			keepPlainFiles(sessionDir);
+			keepPlainFiles(agentDir);
+			restoreGitMeta(workDir, fixture);
+			const d = diffInContainer({ image: spec.sandbox.image, user: `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`, workDir, outDir: join(box, "diff-out"), fixtureHead, docker: spec.sandbox.docker, env: cleanEnv() });
+			if ("error" in d) sandboxRaw.error = d.error;
+			else {
+				dirty = d.dirty;
+				copyFileSync(d.patch, join(trialDir, "diff.patch"));
+				mkdirSync(gradeIn);
+				copyFileSync(d.patch, join(gradeIn, PATCH_NAME));
+			}
+		}
+	} else {
+		// The agent could write .git: the fixture's config and hooks go back before the host runs any git in the tree.
+		restoreGitMeta(workDir, fixture);
+		dirty = git(workDir, "status", "--porcelain", "--ignore-submodules=all").length > 0 || git(workDir, "rev-parse", "HEAD") !== fixtureHead;
+		git(workDir, "add", "-A");
+		writeFileSync(join(trialDir, "diff.patch"), gitRaw(workDir, ["diff", "--cached", "--binary", fixtureHead]));
+	}
 	const tail = (file: string) => (existsSync(file) ? readFileSync(file, "utf8").slice(-20_000) : "");
 	const suffix = followedUp && !suite.dispatch ? "-2" : "";
 	// RPC mode exits 0 after a provider refusal, so a dispatch trial also reads the refusal from the sessions.
@@ -629,7 +657,16 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 		? (mainSession ? quotaInSession(readSession(mainSession)) : false) || childSessions(trialDir).some((f) => quotaInSession(readSession(f))) || (r.exit !== 0 && QUOTA.test(tail(join(trialDir, "stderr.txt"))))
 		: r.exit !== 0 && QUOTA.test(tail(join(trialDir, `stderr${suffix}.txt`)) + tail(join(trialDir, `events${suffix}.jsonl`)));
 	const raw: TrialOutcomeRaw = { exit: r.exit, signal: r.signal, timedOut: r.timedOut, wallMs: endedAt.getTime() - startedAt.getTime(), startedAt: startedAt.toISOString(), endedAt: endedAt.toISOString(), dirty, quota, followedUp, ...(dispatchRaw ? { dispatch: dispatchRaw } : {}), ...(sandboxRaw ? { sandbox: sandboxRaw } : {}) };
-	if (task.kind !== "should_not") {
+	if (task.kind !== "should_not" && spec.sandbox) {
+		// The check grades the patch alone, in a fresh network-less container of the task's image.
+		const exec = task.exec as NonNullable<Task["exec"]>;
+		if (sandboxRaw && !sandboxRaw.error) {
+			const c = runGrader({ image: exec.image, platform: exec.platform, workdir: exec.workdir, checkDir: join(task.dir, "check"), script: exec.check as string, patchDir: gradeIn, artifactDir: join(trialDir, "artifacts"), log: join(trialDir, "check.log"), timeoutS: task.check_timeout_s ?? 300, docker: spec.sandbox.docker, env: cleanEnv() });
+			raw.checkExit = c.exit;
+			raw.checkMs = c.ms;
+			if (c.refused) sandboxRaw.error = `grader refused: ${c.refused}`;
+		}
+	} else if (task.kind !== "should_not") {
 		const env = cleanEnv(task.home === "work" ? { HOME: workDir } : {});
 		const c = runCheck(task, workDir, env, trialDir);
 		raw.checkExit = c.exit;

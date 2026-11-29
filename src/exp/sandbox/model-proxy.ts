@@ -25,7 +25,8 @@ export interface RealCredential {
 	accountId: string;
 }
 
-export type ProxyEvent = { at: string; trial?: string; transport?: "sse" | "ws"; status: number; denied?: string; path?: string; method?: string };
+/** One log line: the trial, transport and status, or the reason a request was refused; never a URL or a header value. */
+export type ProxyEvent = { at: string; trial?: string; transport?: "sse" | "ws"; status: number; denied?: string };
 
 export interface ModelProxy {
 	endpoint: Endpoint;
@@ -78,9 +79,15 @@ const DROP = new Set(["connection", "keep-alive", "proxy-connection", "proxy-aut
 const DROP_BACK = new Set(["connection", "keep-alive", "transfer-encoding", "set-cookie", "upgrade"]);
 
 /** The headers sent upstream: the trial's, minus DROP, plus the real credential. */
+/** The header names a Connection header lists: hop-by-hop for this connection only (RFC 9110 7.6.1). */
+export function connectionNamed(value: string | string[] | undefined): Set<string> {
+	return new Set((Array.isArray(value) ? value.join(",") : value ?? "").split(",").map((t) => t.trim().toLowerCase()).filter(Boolean));
+}
+
 export function upstreamHeaders(raw: IncomingHttpHeaders, cred: RealCredential, host: string, ws: boolean): Record<string, string | string[]> {
 	const out: Record<string, string | string[]> = {};
-	for (const [k, v] of Object.entries(raw)) if (v !== undefined && !DROP.has(k.toLowerCase())) out[k] = v;
+	const named = connectionNamed(raw.connection);
+	for (const [k, v] of Object.entries(raw)) if (v !== undefined && !DROP.has(k.toLowerCase()) && !named.has(k.toLowerCase())) out[k] = v;
 	out.host = host;
 	out.authorization = `Bearer ${cred.token}`;
 	out["chatgpt-account-id"] = cred.accountId;
@@ -141,14 +148,15 @@ export async function startModelProxy(options: {
 	const server = createServer((req, res) => {
 		const a = admit(req, false);
 		if ("status" in a) {
-			emit({ status: a.status, denied: a.reason, path: req.url, method: req.method });
+			emit({ status: a.status, denied: a.reason });
 			return deny(res, a.status, a.reason);
 		}
 		options.credentials().then(
 			(cred) => {
 				const up = request({ protocol: upstream.protocol, hostname: upstream.hostname, port: upstream.port || undefined, method: "POST", path: CODEX_PATH, headers: upstreamHeaders(req.headers, cred, upstream.host, false) }, (ur) => {
 					const headers: Record<string, string | string[]> = {};
-					for (const [k, v] of Object.entries(ur.headers)) if (v !== undefined && !DROP_BACK.has(k)) headers[k] = v;
+					const named = connectionNamed(ur.headers.connection);
+					for (const [k, v] of Object.entries(ur.headers)) if (v !== undefined && !DROP_BACK.has(k) && !named.has(k)) headers[k] = v;
 					res.writeHead(ur.statusCode ?? 502, headers);
 					ur.pipe(res);
 					emit({ trial: a.trial, transport: "sse", status: ur.statusCode ?? 502 });
@@ -168,6 +176,19 @@ export async function startModelProxy(options: {
 		);
 	});
 
+	// No "100 Continue" goes out on Node's own before the token is checked: an Expect header is refused outright.
+	const refuseExpect = (_req: IncomingMessage, res: ServerResponse) => {
+		emit({ status: 417, denied: "expect" });
+		deny(res, 417, "expect");
+	};
+	server.on("checkContinue", refuseExpect);
+	server.on("checkExpectation", refuseExpect);
+	const conns = new Set<Duplex>();
+	server.on("connection", (c: Duplex) => {
+		conns.add(c);
+		c.on("close", () => conns.delete(c));
+	});
+
 	server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
 		sockets.add(socket);
 		socket.on("close", () => sockets.delete(socket));
@@ -178,7 +199,7 @@ export async function startModelProxy(options: {
 		const isWs = String(req.headers.upgrade ?? "").toLowerCase() === "websocket";
 		const a = isWs ? admit(req, true) : { status: 403, reason: "upgrade" };
 		if ("status" in a) {
-			emit({ status: a.status, denied: a.reason, path: req.url, method: req.method });
+			emit({ status: a.status, denied: a.reason });
 			return refuse(a.status, a.reason);
 		}
 		options.credentials().then(
@@ -235,6 +256,7 @@ export async function startModelProxy(options: {
 		requests: (trial) => counts.get(trial) ?? 0,
 		async close() {
 			for (const s of sockets) s.destroy();
+			for (const c of conns) c.destroy();
 			server.closeAllConnections();
 			await closeServer(server);
 		},

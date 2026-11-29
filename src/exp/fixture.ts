@@ -16,8 +16,14 @@ const IDENTITY = {
 	GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
 	GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
 };
-// The user's global and system git config (hooks, signing, templates) stays out of fixture builds.
-export const GIT_ENV = { ...process.env, ...IDENTITY, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+/** No global or system git config or attributes: the user's (or a trial-planted HOME's) never applies. */
+const NO_CONFIG = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_ATTR_NOSYSTEM: "1" };
+const pick = (keys: string[]) => Object.fromEntries(keys.flatMap((k) => (process.env[k] === undefined ? [] : [[k, process.env[k] as string]])));
+/**
+ * The env of every git pi-evals runs on the host: an allow-list, so the runner's GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE
+ * or a HOME naming another repository's config never steer it.
+ */
+export const GIT_ENV: NodeJS.ProcessEnv = { ...pick(["PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ"]), ...IDENTITY, ...NO_CONFIG };
 
 /**
  * Prepended to every git pi-evals runs on the host: a trial's agent can write the work tree's `.git`, so no repository
@@ -25,9 +31,9 @@ export const GIT_ENV = { ...process.env, ...IDENTITY, GIT_CONFIG_GLOBAL: "/dev/n
  */
 export const GIT_HARDEN = ["-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false", "-c", "diff.ignoreSubmodules=all"];
 
-/** The same settings as git's env config (GIT_CONFIG_COUNT), for host scripts such as a task's check.sh. */
+/** The same settings as git's env config (GIT_CONFIG_COUNT), plus no global config, for host scripts such as a check.sh. */
 export function gitHardenEnv(): Record<string, string> {
-	const env: Record<string, string> = {};
+	const env: Record<string, string> = { ...NO_CONFIG };
 	const pairs = GIT_HARDEN.filter((_, i) => i % 2 === 1).map((kv) => kv.split(/=(.*)/s));
 	pairs.forEach(([k, v], i) => {
 		env[`GIT_CONFIG_KEY_${i}`] = k;
@@ -37,7 +43,10 @@ export function gitHardenEnv(): Record<string, string> {
 	return env;
 }
 
-export const git = (cwd: string, ...args: string[]) => execFileSync("git", [...GIT_HARDEN, ...args], { cwd, encoding: "utf8", env: GIT_ENV, maxBuffer: 1 << 28 }).trim();
+/** Host git in a repository at `cwd`, which is its work tree: its own `.git` and index, named explicitly. */
+export const gitRaw = (cwd: string, args: string[]): Buffer =>
+	execFileSync("git", [...GIT_HARDEN, `--git-dir=${join(cwd, ".git")}`, `--work-tree=${cwd}`, ...args], { cwd, env: { ...GIT_ENV, GIT_INDEX_FILE: join(cwd, ".git", "index") }, maxBuffer: 1 << 28 });
+export const git = (cwd: string, ...args: string[]) => gitRaw(cwd, args).toString("utf8").trim();
 
 /**
  * Before any host git in a trial's work tree: put back the fixture's `.git/config` and hooks, and drop the files that

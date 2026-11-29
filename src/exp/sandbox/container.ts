@@ -139,6 +139,24 @@ export const proxyModelsJson = () => `${JSON.stringify({ providers: { "openai-co
 
 export const removeContainer = (name: string, docker = "docker", env?: NodeJS.ProcessEnv) => spawnSync(docker, ["rm", "-f", name], { env, stdio: "ignore", timeout: 60_000 });
 
+const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/**
+ * Remove a container and confirm with Docker that it no longer exists. A CLI that exited (or was killed) says nothing
+ * about the container; until Docker answers "no such container", the runner may still write the work tree. False when
+ * that answer does not come within `waitMs` (Docker down, the container stuck).
+ */
+export function confirmGone(name: string, docker = "docker", env?: NodeJS.ProcessEnv, waitMs = 60_000): boolean {
+	const deadline = Date.now() + waitMs;
+	for (;;) {
+		removeContainer(name, docker, env);
+		const r = spawnSync(docker, ["inspect", "-f", "{{.State.Status}}", name], { env, encoding: "utf8", timeout: 30_000 });
+		if (r.status !== 0 && /no such (container|object)/i.test(r.stderr ?? "")) return true;
+		if (Date.now() >= deadline) return false;
+		sleepSync(Math.min(500, Math.max(0, deadline - Date.now())));
+	}
+}
+
 const alive = (pid: number) => {
 	try {
 		process.kill(pid, 0);

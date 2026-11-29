@@ -350,7 +350,8 @@ test("run: a sandboxed run refuses dispatch suites and image-less tasks; --unsaf
 	writeFileSync(join(t, "task.json"), JSON.stringify({ id: "t1", kind: "anchor", fixture: { dir: "f" }, reference: { patch: "r" } }));
 	let s = loadSuite(root);
 	assert.match(sandboxRefusal(s, s.tasks) ?? "", /no exec image.*--unsafe-host/);
-	writeFileSync(join(t, "task.json"), JSON.stringify({ id: "t1", kind: "anchor", fixture: { dir: "f" }, reference: { patch: "r" }, exec: { image: "img:1" } }));
+	writeFileSync(join(t, "check", "grade.sh"), "exit 0\n");
+	writeFileSync(join(t, "task.json"), JSON.stringify({ id: "t1", kind: "anchor", fixture: { dir: "f" }, reference: { patch: "r" }, exec: { image: "img:1", check: "grade.sh" } }));
 	s = loadSuite(root);
 	assert.equal(sandboxRefusal(s, s.tasks), undefined);
 	assert.equal(s.tasks[0]?.exec?.image, "img:1");

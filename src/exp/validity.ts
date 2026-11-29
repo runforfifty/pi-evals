@@ -4,12 +4,13 @@
  * reference answer passes the fact list on a clean tree and an empty answer fails it.
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cloneTree } from "./fixture.ts";
 import { runScreenshot, screenshotGate } from "./artifacts.ts";
 import { promptCreditsAnchor, shouldNotOutcome } from "./grade.ts";
+import { PATCH_NAME, runGrader } from "./sandbox/grader.ts";
 import type { Task } from "./task.ts";
 
 export interface GateResult {
@@ -31,6 +32,36 @@ function check(task: Task, work: string): { exit: number | null; ms: number; tai
 	const r = spawnSync("bash", [join(".exp-check", "check.sh")], { cwd: work, env, encoding: "utf8", timeout: (task.check_timeout_s ?? 300) * 1000, maxBuffer: 1 << 26 });
 	const out = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim().split("\n");
 	return { exit: r.status, ms: Date.now() - started, tail: out.slice(-3).join(" | ") };
+}
+
+/** The gate of a task graded in a container (`exec.check`): an empty patch must fail, the reference patch must pass. */
+function containerGate(task: Task, lines: string[], fail: (l: string) => void, ok: () => boolean, runs: number): GateResult {
+	const exec = task.exec as NonNullable<Task["exec"]>;
+	const box = mkdtempSync(join(tmpdir(), `pi-evals-gate-${task.id}-`));
+	const grade = (patch: string | undefined, label: string) => {
+		const dir = join(box, `${label}-in`);
+		mkdirSync(dir);
+		if (patch) copyFileSync(patch, join(dir, PATCH_NAME));
+		else writeFileSync(join(dir, PATCH_NAME), "");
+		const log = join(box, `${label}.log`);
+		const r = runGrader({ image: exec.image, platform: exec.platform, workdir: exec.workdir, checkDir: join(task.dir, "check"), script: exec.check as string, patchDir: dir, artifactDir: join(box, `${label}-artifacts`), log, timeoutS: task.check_timeout_s ?? 300 });
+		const tail = readFileSync(log, "utf8").trim().split("\n").slice(-3).join(" | ");
+		return { ...r, tail };
+	};
+	try {
+		const b = grade(undefined, "base");
+		if (b.exit === 0) fail(`base passes the check (${b.tail})`);
+		else lines.push(`ok   base fails the check in a container (exit ${b.exit}${b.refused ? `, refused: ${b.refused}` : ""}, ${(b.ms / 1000).toFixed(1)} s: ${b.tail})`);
+		for (let i = 1; i <= runs; i++) {
+			const r = grade(join(task.dir, task.reference.patch as string), `reference-${i}`);
+			if (r.exit !== 0) fail(`reference run ${i} fails the check (exit ${r.exit}${r.refused ? `, refused: ${r.refused}` : ""}: ${r.tail})`);
+			else if (r.ms > limitMs(task)) fail(`reference run ${i} takes ${(r.ms / 1000).toFixed(0)} s (limit ${limitMs(task) / 1000} s)`);
+			else lines.push(`ok   reference run ${i} passes in a container (${(r.ms / 1000).toFixed(1)} s)`);
+		}
+	} finally {
+		rmSync(box, { recursive: true, force: true });
+	}
+	return { task: task.id, ok: ok(), lines };
 }
 
 /**
@@ -59,6 +90,7 @@ export function gate(task: Task, fixture: string, options: { runs?: number; shot
 		else lines.push("ok   the reference answer with an edit fails");
 		return { task: task.id, ok, lines };
 	}
+	if (task.exec?.check) return containerGate(task, lines, fail, () => ok, options.runs ?? 3);
 	const box = mkdtempSync(join(tmpdir(), `pi-evals-gate-${task.id}-`));
 	try {
 		const base = join(box, "base");
