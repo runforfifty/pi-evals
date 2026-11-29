@@ -93,7 +93,7 @@ test("runner and diff both receive the run's verified bind-mount identity", asyn
 	for (const user of ["999:983", "0:0"]) {
 		const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { quick: true });
 		await runTrial({ tmpRoot: tempRoot, suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir: mkdtempSync(join(tempRoot, "run-")), fixture, sandbox: fakeSandbox(d.bin, { user }) });
-		const calls = d.calls().filter(c => c.startsWith("run "));
+		const calls = d.calls().filter(c => c.startsWith(user === "0:0" ? "create " : "run "));
 		assert.equal(calls.length, 2, calls.join("\n"));
 		for (const c of calls) assert.ok(c.includes(` --user ${user} `));
 	}
@@ -104,10 +104,21 @@ for (const stage of ["runner", "diff"]) {
 		const { s, fixture } = suite();
 		const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { quick: true });
 		let checks = 0;
-		const sandbox = fakeSandbox(d.bin, { user: "0:0", checkDaemon: async () => ++checks >= (stage === "runner" ? 1 : 2) ? "Docker daemon identity changed" : undefined });
+		const sandbox = fakeSandbox(d.bin, { user: "0:0", checkDaemon: async () => ++checks >= (stage === "runner" ? 1 : 4) ? "Docker daemon identity changed" : undefined });
 		const record = await runTrial({ tmpRoot: tempRoot, suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir: mkdtempSync(join(tempRoot, "run-")), fixture, sandbox });
 		assert.match(record.invalid ?? "", /Docker daemon identity changed/);
-		assert.equal(d.calls().filter(c => c.startsWith("run ")).length, stage === "runner" ? 0 : 1);
+		assert.equal(d.calls().filter(c => c.startsWith("create ")).length, stage === "runner" ? 0 : 1);
+	});
+
+	test(`switch after ${stage} create refuses attachment; the newly created ID is force-removed`, async () => {
+		const { s, fixture } = suite();
+		const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { quick: true });
+		const need = stage === "runner" ? 1 : 2;
+		const checkDaemon = async () => d.calls().filter(c => c.startsWith("create ")).length >= need ? "Docker daemon identity changed" : undefined;
+		const record = await runTrial({ tmpRoot: tempRoot, suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir: mkdtempSync(join(tempRoot, "run-")), fixture, sandbox: fakeSandbox(d.bin, { user: "0:0", checkDaemon }) });
+		assert.match(record.invalid ?? "", /daemon identity changed/);
+		assert.equal(d.calls().filter(c => c.startsWith("start ")).length, need - 1);
+		assert.equal(d.calls().filter(c => /^rm -f g\d+$/.test(c)).length, need);
 	});
 }
 

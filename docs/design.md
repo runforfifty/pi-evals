@@ -136,7 +136,8 @@ Under rootless Docker the same numeric UID inside the container usually names a 
 Before starting a trial, pi-evals checks the daemon's `SecurityOptions` and, if rootless or remapped, runs a networkless container with capabilities dropped to create one file in a private bind mount.
 Only a regular file owned by the non-root caller confirms that container `0:0` is suitable; neither the mode name nor a successful Docker exit proves ownership.
 That proof applies to one daemon. All Docker calls in the run use the endpoint resolved at startup, including cleanup and follow-up turns.
-Before each explicit `0:0` launch pi-evals compares the daemon ID and security options at that endpoint with the original reading. A mismatch or failed check stops the run.
+For an explicit `0:0` launch, pi-evals compares the daemon ID and security options before and immediately after creation. Only then does it start the returned container ID. A mismatch or failed check stops the run.
+A user-namespaced grader's staging tree is not reclaimed, imported or deleted until both the removal check and the subsequent daemon identity check pass.
 This check avoids changing the permissions on trial data and leaves the task images' own users alone.
 
 ### Storage choices

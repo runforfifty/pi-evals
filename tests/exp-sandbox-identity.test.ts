@@ -18,7 +18,11 @@ printf '%s\\n' "$*" >> "$LOG"
 case "$1" in
  context) printf '%s\\n' '{"Endpoints":{"docker":{"Host":"unix:///verified.sock"}}}' ;;
  info) if [ -f "$LOG.next" ]; then cat "$LOG.next"; else printf '["first",%s]\\n' "$OPTIONS"; fi; exit "$INFO_STATUS";;
- run) for arg in "$@"; do case "$arg" in *:/probe) dir="\${arg%:/probe}";; esac; done
+ create) for arg in "$@"; do case "$arg" in *:/probe) printf %s "\${arg%:/probe}" > "$LOG.mount";; esac; done
+      if [ "$SWITCH_ON_CREATE" = yes ]; then echo '["second",[]]' > "$LOG.next"; fi; echo probeid;;
+ rm) exit 0;;
+ inspect) echo 'No such container' >&2; exit 1;;
+ start) dir=$(cat "$LOG.mount")
       [ "$WRITE" = yes ] || exit 1
       touch "$dir/owner" || exit 1
       if [ "$(id -u)" = 0 ]; then chown 999 "$dir/owner"; fi;;
@@ -42,6 +46,14 @@ for (const [option, expected] of [["name=rootless", "rootless"], ["name=userns",
 		assert.deepEqual(f.probes(), []);
 	});
 }
+
+test("backend swap during ownership probe creation never starts it; cleanup uses the ID", async t => {
+	const f = setup(t, '["name=rootless"]', { SWITCH_ON_CREATE: "yes" });
+	await assert.rejects(f.detect(), /identity changed/);
+	assert.ok(!f.calls().some(c => c.startsWith("start ")));
+	assert.ok(f.calls().includes("rm -f probeid"));
+	assert.equal(f.probes().length, 1, "staging retained when cleanup is unverified");
+});
 
 test("plain daemon selects the host uid:gid and never launches the root probe", async t => {
 	const f = setup(t, '["name=seccomp,profile=rootless","name=cgroupns"]');

@@ -17,11 +17,11 @@ import { spawn } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { importArtifactTree, removeArtifactTree } from "./artifact-bind.ts";
+import { importArtifactTree, measureArtifacts, removeArtifactTree } from "./artifact-bind.ts";
 import { watchDisk, type DiskWatch } from "./disk-watch.ts";
 import { GIT_HARDEN } from "../fixture.ts";
 import { CappedFile, DEFAULT_LIMITS, DEFAULT_MIN_FREE, type DiskBudget, type GradeLimits } from "./budget.ts";
-import { confirmGone, dockerAsync, ownerId } from "./container.ts";
+import { type CheckDaemon, confirmGone, createChecked, dockerAsync, ownerId } from "./container.ts";
 import { importTar, type TarImport } from "./tar-import.ts";
 
 export const GRADE = { check: "/exp/check", input: "/exp/in", artifacts: "/exp/artifacts" } as const;
@@ -153,6 +153,15 @@ export async function runGrader(
 	let stage: string | undefined;
 	let disk: DiskWatch | undefined;
 	let confirmed: boolean | undefined;
+	const verifyRemoval = g.bindArtifacts && (async () => {
+		const why = await g.bindArtifacts!();
+		if (why) {
+			result.exit = null;
+			result.refused = `grader cleanup: ${why}`;
+			log.write(`[pi-evals: ${result.refused}]\n`);
+		}
+		return why;
+	});
 	const diskStop = new AbortController();
 	const signal = g.bindArtifacts ? AbortSignal.any([diskStop.signal, ...(g.signal ? [g.signal] : [])]) : g.signal;
 	try {
@@ -171,10 +180,11 @@ export async function runGrader(
 			stageRoot = mkdtempSync(join(tmpdir(), "pi-evals-grade-out-"));
 			stage = join(stageRoot, "output");
 			mkdirSync(stage, { mode: 0o700 });
-			disk = await watchDisk({ key: name, dirs: [stage], capBytes: limits.artifactBytes, maxEntries: limits.artifactEntries, intervalMs: limits.diskPollMs, budget: g.budget, minFreeBytes: DEFAULT_MIN_FREE, onOver: why => diskStop.abort(why) });
+			disk = await watchDisk({ key: name, dirs: [stage], measure: measureArtifacts, capBytes: limits.artifactBytes, maxEntries: limits.artifactEntries, intervalMs: limits.diskPollMs, budget: g.budget, minFreeBytes: DEFAULT_MIN_FREE, onOver: why => diskStop.abort(why) });
 		}
 		const c = await dockerAsync(docker, graderCreateArgs(g, name, stage), { env: g.env, timeoutMs: 300_000, signal });
-		const stoppedCreate = stopReason(signal);
+		if (c.status === 0 && c.stdout.trim()) ref = c.stdout.trim().split("\n").pop()!;
+		const stoppedCreate = (await g.bindArtifacts?.()) ?? stopReason(signal);
 		if (stoppedCreate) {
 			log.write(`[pi-evals: ${stoppedCreate}]\n`);
 			result.refused = stoppedCreate;
@@ -185,7 +195,6 @@ export async function runGrader(
 			result.refused = "create";
 			return result;
 		}
-		ref = c.stdout.trim().split("\n").pop() || name;
 		const net = (await dockerAsync(docker, ["inspect", "-f", "{{.HostConfig.NetworkMode}}", ref], { env: g.env })).stdout.trim();
 		if (net !== "none") {
 			log.write(`refused: the grader container's network is ${net || "unknown"}, not none\n`);
@@ -277,11 +286,12 @@ export async function runGrader(
 		await inflight;
 		result.timedOut = run.timedOut;
 		result.exit = run.timedOut || result.refused ? null : run.status;
-		rmSync(g.artifactDir, { recursive: true, force: true });
+		if (!stage) rmSync(g.artifactDir, { recursive: true, force: true });
 		if (result.refused) return result;
 		if (stage && disk) {
-			confirmed = await confirmGone(ref, docker, g.env, g.confirmMs);
+			confirmed = await confirmGone(ref, docker, g.env, g.confirmMs, verifyRemoval);
 			if (!confirmed) return result;
+			rmSync(g.artifactDir, { recursive: true, force: true });
 			const last = await disk.finish();
 			if (last.over) { result.exit = null; result.refused = last.over; log.write(`[pi-evals: ${last.over}]\n`); return result; }
 			result.artifacts = await importArtifactTree(stage, g.artifactDir, limits, g.budget, signal);
@@ -291,7 +301,7 @@ export async function runGrader(
 		log.write(`\n${run.timedOut ? `timed out after ${g.timeoutS} s\n` : ""}exit ${result.exit}\n`);
 		return result;
 	} finally {
-		confirmed ??= await confirmGone(ref, docker, g.env, g.confirmMs);
+		confirmed ??= await confirmGone(ref, docker, g.env, g.confirmMs, verifyRemoval);
 		await disk?.stop();
 		if (!confirmed) {
 			result.leftover = ref;
@@ -387,7 +397,7 @@ export function diffDockerArgs(d: DiffSpec): string[] {
 }
 
 /** The trial's patch and whether it changed anything, from a container; the patch lands in `outDir/diff.patch`. */
-export async function diffInContainer(d: Omit<DiffSpec, "name"> & { docker?: string; env?: NodeJS.ProcessEnv; timeoutS?: number; budget?: DiskBudget; confirmMs?: number; signal?: AbortSignal }): Promise<{ patch: string; dirty: boolean } | { error: string }> {
+export async function diffInContainer(d: Omit<DiffSpec, "name"> & { checkDaemon?: CheckDaemon; docker?: string; env?: NodeJS.ProcessEnv; timeoutS?: number; budget?: DiskBudget; confirmMs?: number; signal?: AbortSignal }): Promise<{ patch: string; dirty: boolean } | { error: string; leftover?: boolean }> {
 	const docker = d.docker ?? "docker";
 	const before = stopReason(d.signal);
 	if (before) return { error: before };
@@ -395,11 +405,20 @@ export async function diffInContainer(d: Omit<DiffSpec, "name"> & { docker?: str
 	const max = d.maxPatchBytes ?? DEFAULT_LIMITS.patchBytes;
 	mkdirSync(d.outDir, { recursive: true });
 	let out: { patch: string; dirty: boolean } | { error: string };
+	let ref = name;
+	const verify = d.user === "0:0" ? d.checkDaemon : undefined;
+	if (d.user === "0:0" && !verify) return { error: "no daemon guard for diff container 0:0" };
 	// The run's stop removes the diff container by name; the CLI is killed with it.
-	const onStop = () => void dockerAsync(docker, ["rm", "-f", name], { env: d.env, timeoutMs: 30_000 });
+	const onStop = () => void dockerAsync(docker, ["rm", "-f", ref], { env: d.env, timeoutMs: 30_000 });
 	d.signal?.addEventListener("abort", onStop, { once: true });
-	const r = await dockerAsync(docker, diffDockerArgs({ ...d, name, maxPatchBytes: max }), { env: d.env, timeoutMs: (d.timeoutS ?? 600) * 1000, signal: d.signal });
+	let args = diffDockerArgs({ ...d, name, maxPatchBytes: max });
+	const opts = { env: d.env, timeoutMs: (d.timeoutS ?? 600) * 1000, signal: d.signal };
+	const c = verify ? await createChecked(docker, args, verify, opts) : undefined;
+	if (c?.id) { ref = c.id; args = ["start", "-a", ref]; }
+	const r = c?.refused ? { status: null, timedOut: false, stderr: c.refused } : await dockerAsync(docker, args, opts);
 	d.signal?.removeEventListener("abort", onStop);
+	// Do not inspect the mounted output until removal is confirmed on the same backend.
+	if (!(await confirmGone(ref, docker, d.env, d.confirmMs, verify))) return { error: c?.refused ?? "diff container not confirmed gone on the verified daemon", leftover: true };
 	const patch = join(d.outDir, PATCH_NAME);
 	const state = join(d.outDir, "state.json");
 	const during = stopReason(d.signal);
@@ -412,6 +431,5 @@ export async function diffInContainer(d: Omit<DiffSpec, "name"> & { docker?: str
 		const s = JSON.parse(readFileSync(state, "utf8")) as { status: number; head: string };
 		out = { patch, dirty: s.status > 0 || s.head !== d.fixtureHead };
 	}
-	if (!(await confirmGone(name, docker, d.env, d.confirmMs))) out = { error: "diff container not confirmed gone" };
 	return out;
 }

@@ -66,6 +66,8 @@ export async function watchDisk(o: {
 	budget?: DiskBudget;
 	intervalMs?: number;
 	maxEntries?: number;
+	/** A private artifact mount refuses measurement errors; only finish() sees a confirmed-gone grader. */
+	measure?: (dir: string, max: number, final: boolean) => ReturnType<typeof measureTree>;
 	minFreeBytes?: number;
 	/** Paths whose file systems must keep `minFreeBytes` free (default the watched dirs). */
 	freePaths?: string[];
@@ -75,10 +77,10 @@ export async function watchDisk(o: {
 	onOver: (why: string) => void;
 }): Promise<DiskWatch> {
 	const maxEntries = o.maxEntries ?? 500_000;
-	const total = async () => {
+	const total = async (final = false) => {
 		let bytes = 0;
 		for (const d of o.dirs) {
-			const m = await measureTree(d, maxEntries);
+			const m = await (o.measure ?? measureTree)(d, maxEntries, final);
 			if (m.capped) return { bytes, capped: true };
 			bytes += m.bytes;
 		}
@@ -93,8 +95,10 @@ export async function watchDisk(o: {
 		over = why;
 		o.onOver(why);
 	};
-	const check = async () => {
-		const t = await total();
+	const check = async (final = false) => {
+		let t;
+		try { t = await total(final); }
+		catch (error) { call(`disk cap: cannot measure the trial's mounts: ${error}`); return; }
 		growth = Math.max(0, t.bytes - baseline);
 		// The run's budget always holds what the trial took, whatever else is wrong.
 		const fits = o.budget ? o.budget.hold(o.key, growth) : true;
@@ -138,7 +142,7 @@ export async function watchDisk(o: {
 		finish() {
 			finished ??= (async () => {
 				await stop();
-				await check();
+				await check(true);
 				return { ...(over ? { over } : {}), growth };
 			})();
 			return finished;

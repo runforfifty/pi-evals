@@ -16,6 +16,31 @@ async function openDir(path: string | Buffer) {
 	return opendir(path, { encoding: "buffer" as BufferEncoding });
 }
 
+/** Strict staging walk: unknown usage refuses the grade. Only the confirmed-gone final pass may restore modes. */
+export async function measureArtifacts(dir: string, max: number, gone: boolean) {
+	const pending = [Buffer.from(dir)];
+	let bytes = 0, entries = 0;
+	while (pending.length) {
+		const path = pending.pop()!;
+		const st = await lstat(path);
+		if (!st.isDirectory()) throw new Error("artifact directory changed during measure");
+		if ((st.mode & 0o500) !== 0o500) {
+			if (!gone) throw new Error("unreadable artifact directory");
+			await chmod(path, (st.mode & 0o777) | 0o700);
+		}
+		// No readdir array: even one flat directory can hold far more than the entry cap.
+		for await (const e of await opendir(path, { encoding: "buffer" as BufferEncoding, bufferSize: 1 })) {
+			if (++entries > max) return { bytes, entries, capped: true };
+			const child = Buffer.concat([path, Buffer.from("/"), Buffer.from(e.name)]);
+			const entry = await lstat(child);
+			bytes += entry.blocks * 512;
+			if (entry.isDirectory()) pending.push(child);
+			else if (gone && entry.isFile() && entry.nlink === 1 && !(entry.mode & 0o400)) await chmod(child, (entry.mode & 0o777) | 0o400);
+		}
+	}
+	return { bytes, entries, capped: false };
+}
+
 /** Remove even a rejected, over-cap or chmod-000 tree; symlinks are unlinked, not traversed. */
 export async function removeArtifactTree(root: string): Promise<void> {
 	// Walk by byte name so even a rejected non-UTF-8 name can be removed. Close a directory before opening its children.

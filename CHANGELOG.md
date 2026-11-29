@@ -8,6 +8,8 @@
 
 - Fix missing grading artifacts on rootless Docker when the check and patch are mounted read-only. User-namespaced graders now write to a watched private mount, which is imported only after confirmed removal. Other daemons keep the existing tar import and report `docker cp` errors in `check.log`.
 
+- Stop user-namespaced grading if staging usage cannot be measured. Check daemon identity after container creation and again when accepting removal, before reclaiming or importing files.
+
 ## 0.12.0
 
 Trial isolation: experiment trials run in containers by default. Build the runner image once per pi version with `pi-evals exp image build`.

@@ -206,6 +206,17 @@ export function dockerAsync(docker: string, args: string[], opts: { env?: NodeJS
 	});
 }
 
+export type CheckDaemon = () => Promise<string | undefined>;
+
+/** A userns create does not execute image code. Check the daemon again before attaching by the returned ID. */
+export async function createChecked(docker: string, args: string[], check: CheckDaemon, opts: { env?: NodeJS.ProcessEnv; signal?: AbortSignal; timeoutMs?: number }) {
+	const r = await dockerAsync(docker, ["create", ...args.slice(1)], opts);
+	const id = r.stdout.trim();
+	const why = await check();
+	if (r.status !== 0 || !/^[a-zA-Z0-9]+$/.test(id)) return { refused: why ?? `docker create failed: ${r.stderr.trim() || "no container ID"}` };
+	return { id, refused: why };
+}
+
 const NO_SUCH = /no such (container|object)/i;
 
 /**
@@ -213,13 +224,13 @@ const NO_SUCH = /no such (container|object)/i;
  * says nothing about the container: until Docker answers "no such container", it may still run. False when that
  * answer does not come within `waitMs` (Docker down, the container stuck).
  */
-export async function confirmGone(ref: string, docker = "docker", env?: NodeJS.ProcessEnv, waitMs = 60_000): Promise<boolean> {
+export async function confirmGone(ref: string, docker = "docker", env?: NodeJS.ProcessEnv, waitMs = 60_000, verifyGone?: CheckDaemon): Promise<boolean> {
 	const deadline = Date.now() + waitMs;
 	for (;;) {
 		const left = Math.max(1000, deadline - Date.now());
 		await dockerAsync(docker, ["rm", "-f", ref], { env, timeoutMs: Math.min(30_000, left) });
 		const r = await dockerAsync(docker, ["inspect", "-f", "{{.State.Status}}", ref], { env, timeoutMs: Math.min(30_000, left) });
-		if (r.status !== 0 && NO_SUCH.test(r.stderr)) return true;
+		if (r.status !== 0 && NO_SUCH.test(r.stderr)) return !(await verifyGone?.());
 		if (Date.now() >= deadline) return false;
 		await sleep(Math.min(500, Math.max(0, deadline - Date.now())));
 	}

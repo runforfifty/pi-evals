@@ -20,7 +20,7 @@ import { type Efficiency, efficiency, findLeak, gradeTranscript, readSession, sh
 import { closeWorkspace, createWorkspace, type HerdrLab, herdrEnv, sweepProcesses, trialProcesses } from "./herdr-lab.ts";
 import { runRpc } from "./rpc.ts";
 import { CappedFile, DEFAULT_LIMITS, DEFAULT_MIN_FREE, type DiskBudget, type GradeLimits } from "./sandbox/budget.ts";
-import { cidOf, confirmGone, containerPath, dockerAsync, proxyModelsJson, type TrialContainer, trialDockerArgs } from "./sandbox/container.ts";
+import { cidOf, confirmGone, createChecked, containerPath, dockerAsync, proxyModelsJson, type TrialContainer, trialDockerArgs } from "./sandbox/container.ts";
 import { type ExecBroker, labelOf } from "./sandbox/exec-broker.ts";
 import { measureTree, sessionOverCaps, watchDisk } from "./sandbox/disk-watch.ts";
 import { diffInContainer, keepPlainFiles, PATCH_NAME, reclaimTree, runGrader, stopReason } from "./sandbox/grader.ts";
@@ -641,12 +641,12 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 		return revoked;
 	};
 	// The runner now running, so a halt (disk watcher, the run's stop) can stop it as the deadline does.
-	let current: { cidfile: string; name: string } | undefined;
+	let current: { cidfile: string; name: string; id?: string } | undefined;
 	const env = sb.env;
 	let daemonError: string | undefined;
 	const halt = new AbortController();
 	const stopRunner = () => {
-		if (current) void dockerAsync(docker, ["rm", "-f", cidOf(current.cidfile) ?? current.name], { env, timeoutMs: 30_000 });
+		if (current) void dockerAsync(docker, ["rm", "-f", current.id ?? cidOf(current.cidfile) ?? current.name], { env, timeoutMs: 30_000 });
 	};
 	halt.signal.addEventListener("abort", () => {
 		void revokeAll();
@@ -684,20 +684,33 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 			const d = trialDockerArgs({ ...c, name: one, cidfile }, piArgv);
 			daemonError = await sb.checkDaemon();
 			if (daemonError || halt.signal.aborted || sb.stop?.aborted) return { exit: null, signal: null, timedOut: false };
-			current = { cidfile, name: one };
+			const verify = sb.user === "0:0" ? sb.checkDaemon : undefined;
+			const launchEnv = { ...env, ...d.env };
+			let ref = one;
 			try {
-				return await runAgent(docker, d.args, t.workDir, { ...env, ...d.env }, t.trialDir, Math.max(0, deadline - Date.now()), suffix, () => {
+				let args = d.args;
+				if (verify) {
+					const c = await createChecked(docker, args, verify, { env: launchEnv, signal: halt.signal, timeoutMs: Math.max(1, deadline - Date.now()) });
+					if (c.id) ref = c.id;
+					daemonError = c.refused;
+					if (daemonError || halt.signal.aborted) return { exit: null, signal: null, timedOut: false };
+					args = ["start", "-a", ref];
+				}
+				current = { cidfile, name: one, ...(verify ? { id: ref } : {}) };
+				return await runAgent(docker, args, t.workDir, launchEnv, t.trialDir, Math.max(0, deadline - Date.now()), suffix, () => {
 					void revokeAll();
-					void dockerAsync(docker, ["rm", "-f", cidOf(cidfile) ?? one], { env, timeoutMs: 30_000 });
+					void dockerAsync(docker, ["rm", "-f", cidOf(cidfile) ?? ref], { env, timeoutMs: 30_000 });
 				}, { eventBytes: limits.eventBytes, stderrBytes: limits.stderrBytes, budget: sb.budget, halt: halt.signal });
 			} finally {
 				// The CLI ending says nothing about the container: until Docker confirms it gone it may still write.
-				if (!(await confirmGone(cidOf(cidfile) ?? one, docker, env, sb.confirmMs))) stopped = false;
+				if (!(await confirmGone(cidOf(cidfile) ?? ref, docker, env, sb.confirmMs, verify))) stopped = false;
 				current = undefined;
 			}
 		};
 		const args = piArgs(suite, task, arm, t.sessionDir, undefined, inside);
-		writeFileSync(join(t.trialDir, "command.json"), `${JSON.stringify({ bin: docker, args: trialDockerArgs(c, args).args, cwd: t.workDir, isolation: "container", pi: args }, null, 2)}\n`);
+		const recorded = trialDockerArgs(c, args).args;
+		if (sb.user === "0:0") recorded[0] = "create"; // start -a uses the ID returned by this create
+		writeFileSync(join(t.trialDir, "command.json"), `${JSON.stringify({ bin: docker, args: recorded, cwd: t.workDir, isolation: "container", pi: args }, null, 2)}\n`);
 		// Each stage checks the run's stop before it starts: a stopped run starts no runner.
 		let r = stopReason(sb.stop) ? { exit: null, signal: null, timedOut: false } : await run(args, "");
 		let followedUp = false;
@@ -716,7 +729,7 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 		const fin = stopped ? await disk.finish() : (await disk.stop(), { over: undefined as string | undefined, growth: disk.growth() });
 		const refused = daemonError ?? stopReason(sb.stop);
 		const error = !stopped
-			? "runner not confirmed stopped by Docker; the work tree was not read or graded"
+			? (daemonError ?? "runner not confirmed stopped by Docker; the work tree was not read or graded")
 			: refused
 				? refused
 				: fin.over
@@ -831,8 +844,8 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 		if (sandboxRaw?.stopped && !sandboxRaw.error) {
 			restoreGitMeta(workDir, fixture);
 			const refusal = await spec.sandbox.checkDaemon();
-			const d = refusal ? { error: refusal } : await diffInContainer({ image: spec.sandbox.image, user: spec.sandbox.user, workDir, outDir: join(box, "diff-out"), fixtureHead, docker: spec.sandbox.docker, env: spec.sandbox.env, maxPatchBytes: spec.sandbox.limits?.patchBytes, budget: spec.sandbox.budget, confirmMs: spec.sandbox.confirmMs, signal: spec.sandbox.stop });
-			if ("error" in d) sandboxRaw.error = d.error;
+			const d = refusal ? { error: refusal } : await diffInContainer({ checkDaemon: spec.sandbox.checkDaemon, image: spec.sandbox.image, user: spec.sandbox.user, workDir, outDir: join(box, "diff-out"), fixtureHead, docker: spec.sandbox.docker, env: spec.sandbox.env, maxPatchBytes: spec.sandbox.limits?.patchBytes, budget: spec.sandbox.budget, confirmMs: spec.sandbox.confirmMs, signal: spec.sandbox.stop });
+			if ("error" in d) { sandboxRaw.error = d.error; if (d.leftover) sandboxRaw.stopped = false; }
 			else {
 				dirty = d.dirty;
 				copyFileSync(d.patch, join(trialDir, "diff.patch"));

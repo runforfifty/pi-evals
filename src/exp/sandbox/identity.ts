@@ -1,6 +1,6 @@
 import { lstatSync, mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import { dockerAsync } from "./container.ts";
+import { basename, join } from "node:path";
+import { confirmGone, createChecked, dockerAsync, ownerId } from "./container.ts";
 import { readDaemon } from "./daemon.ts";
 
 /** Latch a stop if the verified backend behind a pinned endpoint changes. */
@@ -32,16 +32,29 @@ export async function detectSandboxIdentity(docker: string, image: string, runDi
 	// A rootful userns-remap daemon usually maps zero to a subordinate uid, NOT to its caller.
 	// A private directory tests the actual bind mount without changing permissions or touching trial data.
 	const dir = mkdtempSync(join(runDir, ".owner-"));
+	const name = `pi-evals-owner-${process.pid}-${basename(dir).slice(-6)}`;
+	let removable = true;
 	try {
 		const refusal = await checkDaemon();
 		if (refusal) throw new Error(refusal);
-		const r = await dockerAsync(docker, ["run", "--rm", "--network", "none", "--log-driver", "none", "--user", "0:0", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--pids-limit", "16", "--memory", "64m", "-v", `${dir}:/probe`, "--entrypoint", "touch", image, "/probe/owner"], { env });
+		let ref = name;
+		removable = false;
+		let r;
+		try {
+			const c = await createChecked(docker, ["create", "--rm", "--name", name, "--label", `pi-evals-owner=${ownerId()}`, "--network", "none", "--log-driver", "none", "--user", "0:0", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--pids-limit", "16", "--memory", "64m", "-v", `${dir}:/probe`, "--entrypoint", "touch", image, "/probe/owner"], checkDaemon, { env });
+			ref = c.id ?? name;
+			if (c.refused) throw new Error(c.refused);
+			r = await dockerAsync(docker, ["start", "-a", ref], { env });
+		} finally {
+			removable = await confirmGone(ref, docker, env, undefined, checkDaemon);
+			if (!removable) throw new Error(`ownership probe cleanup not verified (${verified.signal.reason ?? ref}); retained ${dir}`);
+		}
 		const owner = lstatSync(join(dir, "owner"), { throwIfNoEntry: false });
 		if (r.status !== 0 || !owner?.isFile() || owner.uid !== uid) {
 			throw new Error(`Docker ${userns}: cannot verify that container 0:0 writes as host uid ${uid} (${r.stderr.trim() || (owner ? `file uid ${owner.uid}` : "no probe file")})`);
 		}
 	} finally {
-		rmSync(dir, { recursive: true, force: true });
+		if (removable) rmSync(dir, { recursive: true, force: true });
 	}
 	return { ...verified, user: "0:0" };
 }
