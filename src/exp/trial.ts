@@ -162,6 +162,8 @@ export interface TrialSpec {
 
 export interface TrialSandbox {
 	runId: string;
+	/** Container uid:gid verified at run startup for writes to host bind mounts. */
+	user: string;
 	/** The runner image the trial container runs. */
 	image: string;
 	proxy: ModelProxy;
@@ -664,13 +666,12 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 	try {
 		writeFileSync(join(t.agentDir, "auth.json"), dummyAuthJson(modelToken), { mode: 0o600 });
 		writeFileSync(join(t.agentDir, "models.json"), proxyModelsJson());
-		const uid = process.getuid?.() ?? 1000;
-		const gid = process.getgid?.() ?? 1000;
+		const [uid, gid] = sb.user.split(":");
 		// A passwd entry for the trial's uid, so git, whoami and getpass resolve it on the read-only root.
 		const passwd = join(t.box, "passwd");
-		writeFileSync(passwd, `root:x:0:0:root:/root:/bin/bash\ntrial:x:${uid}:${gid}:trial:/home/trial:/bin/bash\n`);
+		writeFileSync(passwd, (uid === "0" ? "" : "root:x:0:0:root:/root:/bin/bash\n") + `trial:x:${uid}:${gid}:trial:/home/trial:/bin/bash\n`);
 		const name = `pi-evals-${labelOf(sb.runId)}-${labelOf(key)}`.slice(0, 180) + `-${Math.random().toString(36).slice(2, 8)}`;
-		const c: TrialContainer = { name, image: sb.image, runId: sb.runId, user: `${uid}:${gid}`, workDir: t.workDir, agentDir: t.agentDir, sessionDir: t.sessionDir, suiteDir: suite.dir, sockets: sb.sockets, homeIsWork: task.home === "work", piBin: spec.piBin, execToken, passwd };
+		const c: TrialContainer = { name, image: sb.image, runId: sb.runId, user: sb.user, workDir: t.workDir, agentDir: t.agentDir, sessionDir: t.sessionDir, suiteDir: suite.dir, sockets: sb.sockets, homeIsWork: task.home === "work", piBin: spec.piBin, execToken, passwd };
 		const inside = (p: string) => containerPath(p, c);
 		let stopped = true;
 		const run = async (piArgv: string[], suffix: string) => {
@@ -822,7 +823,7 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 		if (sandboxRaw && !sandboxRaw.error && stopReason(spec.sandbox.stop)) sandboxRaw.error = stopReason(spec.sandbox.stop);
 		if (sandboxRaw?.stopped && !sandboxRaw.error) {
 			restoreGitMeta(workDir, fixture);
-			const d = await diffInContainer({ image: spec.sandbox.image, user: `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`, workDir, outDir: join(box, "diff-out"), fixtureHead, docker: spec.sandbox.docker, env: cleanEnv(), maxPatchBytes: spec.sandbox.limits?.patchBytes, budget: spec.sandbox.budget, confirmMs: spec.sandbox.confirmMs, signal: spec.sandbox.stop });
+			const d = await diffInContainer({ image: spec.sandbox.image, user: spec.sandbox.user, workDir, outDir: join(box, "diff-out"), fixtureHead, docker: spec.sandbox.docker, env: cleanEnv(), maxPatchBytes: spec.sandbox.limits?.patchBytes, budget: spec.sandbox.budget, confirmMs: spec.sandbox.confirmMs, signal: spec.sandbox.stop });
 			if ("error" in d) sandboxRaw.error = d.error;
 			else {
 				dirty = d.dirty;

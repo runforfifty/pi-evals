@@ -150,6 +150,13 @@ The model's shell is the trial's shell, and a task repository may carry a prompt
 - **mounts** for only the work tree, the trial's agent and session dirs, and the suite's `vendor/` and `arms/` read-only. `tasks/`, with the references and hidden checks, is not mounted;
 - **an env pi-evals writes**: `HOME`, `PI_OFFLINE`, `PI_CODING_AGENT_DIR` and the sandbox's `EXP_*`. Nothing comes from your env.
 
+**Who owns trial files.** On a daemon without user namespaces, including a default OrbStack setup, the runner and diff use your host UID and GID.
+On rootless Docker or a daemon with `userns-remap`, they use container `0:0` only after a test write to a private bind mount produces a file owned by your non-root host UID.
+A typical `userns-remap` setup maps container root to a subordinate UID instead; pi-evals refuses that mapping rather than changing mount permissions.
+The run also stops before any trial if Docker's security options cannot be read or you start pi-evals as host root.
+`run.json` records `isolation.userns` as `rootless`, `remap`, or `none`.
+Exec, grader, relay and disk probes keep their image's default user.
+
 The trial's `auth.json` is a dummy OAuth credential: a token per trial that only the **model proxy** accepts. The proxy runs on the host, one per run. It allows only `POST /backend-api/codex/responses` (SSE) and a WebSocket upgrade of that path, and refuses a wrong token before reading the body. It swaps the dummy `Authorization` and `chatgpt-account-id` for the real ones from pi's ModelRuntime, which refreshes OAuth under pi's lock, and caps a trial at 400 requests. `--auth` picks the `auth.json` it reads. Requests go in `<run>/proxy.jsonl`, with no header values.
 
 An image task names its Docker image and its grading script in `task.json` (`"exec": {"image": "…", "workdir": "/app", "check": "grade.sh"}`). Its `./run-in-image` calls the **exec broker**, which takes a trial token and an argv array and runs one fixed command: `docker run --rm --network none --memory 4g -v <work>:/work:ro <image>`, then copies the tree over the image's work dir and runs `"$@"`. The argv never reaches a shell as text. The broker bounds each request (the argv line, each argument and the count), closes a connection that has not sent its token and argv within 10 s, caps a call's output at 64 MiB, and holds output back while the reader is slow. Exec containers run with no capabilities, `no-new-privileges` and `--pids-limit 2048`; the tree is copied in without its ownership (root without `CAP_CHOWN` cannot keep it).

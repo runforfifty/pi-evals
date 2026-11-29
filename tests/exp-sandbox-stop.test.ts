@@ -49,6 +49,7 @@ function suite(task: Record<string, unknown> = {}) {
 const fakeSandbox = (docker: string, over: Record<string, unknown> = {}) =>
 	({
 		runId: "r",
+		user: "501:20",
 		image: "runner:1",
 		docker,
 		confirmMs: 800,

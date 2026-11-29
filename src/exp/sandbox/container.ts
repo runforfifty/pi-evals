@@ -53,7 +53,7 @@ export interface TrialContainer {
 	name: string;
 	image: string;
 	runId: string;
-	/** `uid:gid` the container runs as: the host user's, so the files it writes stay the user's. */
+	/** Container `uid:gid` that writes as the host user on the trial's bind mounts. */
 	user: string;
 	workDir: string;
 	agentDir: string;

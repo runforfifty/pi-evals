@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.1 (unreleased)
+
+- Fix trials on rootless Docker: the runner can write its work tree and session, and the diff container can write `diff.patch`.
+  Each sandboxed run records Docker's user namespace mode and refuses to use container root unless a bind-mount write confirms it maps to the non-root host user.
+
 ## 0.12.0
 
 Trial isolation: experiment trials run in containers by default. Build the runner image once per pi version with `pi-evals exp image build`.

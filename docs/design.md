@@ -128,6 +128,15 @@ They are counted as 「被糾正」 by rule, failure type, the skills loaded bef
 The count covers corrections that were logged, not every mistake; with fewer than 20, the report says it is too few to show a trend.
 A label whose session is not extracted yet enters a date or project filter by its own time and project, and is not cut at the last extract unless the user set an end date, so it shows up at once.
 
+### File ownership in the trial sandbox
+
+The host needs to read, chmod and remove the files the runner and diff write to bind mounts.
+On a daemon without user namespaces, those containers run with the caller's numeric UID and GID.
+Under rootless Docker the same numeric UID inside the container usually names a different user outside it.
+Before starting a trial, pi-evals checks the daemon's `SecurityOptions` and, if rootless or remapped, runs a networkless container with capabilities dropped to create one file in a private bind mount.
+Only a regular file owned by the non-root caller confirms that container `0:0` is suitable; neither the mode name nor a successful Docker exit proves ownership.
+This check avoids changing the permissions on trial data and leaves the task images' own users alone.
+
 ### Storage choices
 
 JSON lines and JSON files, no database: the index is rebuilt from per-session summaries in about a second, and the reader needs no service (research §4: everything reduces to files plus one static page).

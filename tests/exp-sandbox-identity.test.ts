@@ -1,0 +1,70 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { detectSandboxIdentity } from "../src/exp/sandbox/identity.ts";
+
+const posix: { getuid(): number } = process as NodeJS.Process & { getuid(): number };
+
+function setup(t: TestContext, options: string, extra: NodeJS.ProcessEnv = {}) {
+	const root = mkdtempSync(join(tmpdir(), "identity-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const docker = join(root, "docker");
+	const log = join(root, "calls");
+	writeFileSync(docker, `#!/bin/sh
+printf '%s\\n' "$*" >> "$LOG"
+case "$1" in
+ info) echo "$OPTIONS"; exit "$INFO_STATUS";;
+ run) for arg in "$@"; do case "$arg" in *:/probe) dir="\${arg%:/probe}";; esac; done
+      [ "$WRITE" = yes ] || exit 1
+      touch "$dir/owner" || exit 1
+      if [ "$(id -u)" = 0 ]; then chown 999 "$dir/owner"; fi;;
+ *) exit 1;;
+esac\n`, { mode: 0o755 });
+	const uid = process.getuid!() || 999;
+	t.mock.method(posix, "getuid", () => uid);
+	const env = { ...process.env, OPTIONS: options, LOG: log, INFO_STATUS: "0", WRITE: "yes", ...extra };
+	return { detect: () => detectSandboxIdentity(docker, "image", root, env), calls: () => readFileSync(log, "utf8").trim().split("\n"), probes: () => readdirSync(root).filter(s => s.startsWith(".owner-")), uid };
+}
+
+for (const [option, expected] of [["name=rootless", "rootless"], ["name=userns", "remap"]]) {
+	test(`${expected}: root must write a file owned by the caller before it is selected`, async t => {
+		const f = setup(t, JSON.stringify(["name=seccomp,profile=builtin", option]));
+		assert.deepEqual(await f.detect(), { userns: expected, user: "0:0" });
+		const [info, probe] = f.calls();
+		assert.equal(info, "info --format {{json .SecurityOptions}}");
+		assert.match(probe!, /--user 0:0 --cap-drop ALL --security-opt no-new-privileges --read-only/);
+		assert.deepEqual(f.probes(), []);
+	});
+}
+
+test("plain daemon selects the host uid:gid and never launches the root probe", async t => {
+	const f = setup(t, '["name=seccomp,profile=rootless","name=cgroupns"]');
+	assert.deepEqual(await f.detect(), { userns: "none", user: `${f.uid}:${process.getgid!()}` });
+	assert.equal(f.calls().length, 1);
+	t.mock.method(posix, "getuid", () => 0);
+	await assert.rejects(f.detect(), /non-root host user/);
+	assert.ok(f.calls().every(s => s.startsWith("info ")));
+});
+
+for (const [description, output, code] of [["CLI failure", "[]", "1"], ["not JSON", "", "0"], ["absent", "null", "0"], ["invalid item", "[2]", "0"]]) {
+	test(`unreadable SecurityOptions (${description}) never starts a container`, async t => {
+		const f = setup(t, output!, { INFO_STATUS: code });
+		await assert.rejects(f.detect(), /cannot read Docker SecurityOptions/);
+		assert.equal(f.calls().length, 1);
+	});
+}
+
+test("a subordinate UID is not the caller; a successful docker exit alone is insufficient", async t => {
+	const f = setup(t, '["name=userns"]');
+	t.mock.method(posix, "getuid", () => f.uid + 1);
+	await assert.rejects(f.detect(), /cannot verify.*file uid/);
+	assert.deepEqual(f.probes(), []);
+});
+
+test("an unwritable probe mount refuses the run and leaves no scratch directory", async t => {
+	const f = setup(t, '["name=rootless"]', { WRITE: "no" });
+	await assert.rejects(f.detect(), /cannot verify.*no probe file/);
+	assert.deepEqual(f.probes(), []);
+});

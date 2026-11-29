@@ -49,6 +49,7 @@ function suite(task: Record<string, unknown> = {}) {
 const fakeSandbox = (docker: string, over: Record<string, unknown> = {}) =>
 	({
 		runId: "r",
+		user: "501:20",
 		image: "runner:1",
 		docker,
 		confirmMs: 800,
@@ -87,6 +88,17 @@ test("ISO-16: with exec containers not confirmed gone, the host neither reads th
 	assert.ok(!existsSync(join(runDir, "trials", "t1", "bare", "1", "diff.patch")));
 });
 
+test("runner and diff both receive the run's verified bind-mount identity", async () => {
+	const { s, fixture } = suite();
+	for (const user of ["999:983", "0:0"]) {
+		const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { quick: true });
+		await runTrial({ tmpRoot: tempRoot, suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir: mkdtempSync(join(tempRoot, "run-")), fixture, sandbox: fakeSandbox(d.bin, { user }) });
+		const calls = d.calls().filter(c => c.startsWith("run "));
+		assert.equal(calls.length, 2, calls.join("\n"));
+		for (const c of calls) assert.ok(c.includes(` --user ${user} `));
+	}
+});
+
 // --- ISO-17 (trial level) ----------------------------------------------------------------------------------------
 
 test("ISO-17: a trial that fills its work mount past the cap is stopped at once and invalid", async () => {
@@ -121,11 +133,13 @@ test("ISO-18: no Docker-kept logs for trial-controlled output; the relay's log r
 	const runner = trialDockerArgs({ name: "n", image: "i", runId: "r", user: "1:1", workDir: "/w", agentDir: "/a", sessionDir: "/s", suiteDir: tempRoot, sockets: { kind: "volume", name: "v" } }, []).args;
 	for (const [k, args] of Object.entries({ exec: execDockerArgs({ trial: "t", image: "i", workDir: "/w" }, ["x"], "n"), grader: graderCreateArgs(g, "n"), diff: diffDockerArgs({ image: "r", user: "1:1", workDir: "/w", outDir: "/o", fixtureHead: "h", name: "n" }), runner })) {
 		assert.equal(args[args.indexOf("--log-driver") + 1], "none", `${k}: --log-driver none`);
+		if (k === "exec" || k === "grader") assert.ok(!args.includes("--user"), `${k} keeps the task image's user`);
 	}
 	const d = fakeDocker(mkdtempSync(join(tempRoot, "d-")), { quick: true });
 	const relay = await startRelay({ runId: "r", image: "i", modelPort: 1, execPort: 2, docker: d.bin });
 	relay.stop();
 	const run = d.calls().find((c) => c.startsWith("run -d")) ?? "";
+	assert.doesNotMatch(run, /--user /, "the relay keeps the image's user");
 	assert.match(run, /--log-driver json-file/);
 	assert.match(run, /--log-opt max-size=\S+/);
 	assert.match(run, /--log-opt max-file=1/);
