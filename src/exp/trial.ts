@@ -110,6 +110,8 @@ export interface DispatchRecord {
 	workspaceClosed: boolean;
 	/** `subagent` and `subagent_resume` calls the main made. */
 	calls: number;
+	/** The reported child sessions against the files on disk. */
+	childSessions?: ChildSessionCheck;
 }
 
 export interface TrialRecord {
@@ -383,18 +385,54 @@ export function sumEfficiency(list: Efficiency[]): Efficiency {
 	return e;
 }
 
-/** Launch calls the main made, by child session file (from the tool results' details). */
+/**
+ * Launch calls the main made, and every child session it was told about: a `subagent` result's `sessionFile`, a
+ * `subagent_resume` result's `sessionPath`, and a delivered `subagent_result`'s `sessionFile`.
+ */
 function launches(entries: unknown[]): { calls: number; bySession: Map<string, { name?: string; agent?: string; model?: string }> } {
 	const bySession = new Map<string, { name?: string; agent?: string; model?: string }>();
+	const note = (file: unknown, d: Record<string, unknown>) => {
+		if (typeof file !== "string" || !file) return;
+		const known = bySession.get(file) ?? {};
+		bySession.set(file, { name: known.name ?? (d.name as string | undefined), agent: known.agent ?? (d.agent as string | undefined), model: known.model ?? (d.model as string | undefined) });
+	};
 	let calls = 0;
 	for (const raw of entries) {
-		const m = (raw as Raw)?.message;
-		if ((raw as Raw)?.type !== "message" || m?.role !== "toolResult" || (m.toolName !== "subagent" && m.toolName !== "subagent_resume")) continue;
+		const e = raw as Raw & { details?: Record<string, unknown> };
+		if (e?.type === "custom_message" && e.customType === "subagent_result") {
+			note(e.details?.sessionFile, e.details ?? {});
+			continue;
+		}
+		const m = e?.message;
+		if (e?.type !== "message" || m?.role !== "toolResult" || (m.toolName !== "subagent" && m.toolName !== "subagent_resume")) continue;
 		calls++;
 		const d = m.details ?? {};
-		if (typeof d.sessionFile === "string") bySession.set(d.sessionFile, { name: d.name as string | undefined, agent: d.agent as string | undefined, model: d.model as string | undefined });
+		note(m.toolName === "subagent" ? d.sessionFile : d.sessionPath, d);
 	}
 	return { calls, bySession };
+}
+
+/** How the child sessions the main reported line up with the files on disk. */
+export interface ChildSessionCheck {
+	reported: number;
+	onDisk: number;
+	/** Reported sessions with no file on disk. */
+	missing: string[];
+	/** Reported sessions that match more than one file by name, and so none. */
+	ambiguous: string[];
+}
+
+/**
+ * The file a reported child session is, or why there is none: its path as reported (an unsafe-host trial), under the
+ * trial's agent dir for a container path (`/exp/agent/...`), else the one file on disk with its name.
+ */
+export function childFileOf(trialDir: string, reported: string, disk: string[]): { file: string } | { missing: true } | { ambiguous: number } {
+	const agent = join(trialDir, "agent");
+	const mapped = reported.startsWith(`${IN.agent}/`) ? join(agent, reported.slice(IN.agent.length + 1)) : reported;
+	if (disk.includes(mapped)) return { file: mapped };
+	const named = disk.filter((f) => basename(f) === basename(reported));
+	if (named.length === 1) return { file: named[0] as string };
+	return named.length ? { ambiguous: named.length } : { missing: true };
 }
 
 /** Why a session's stamp does not show the arm (main: the arm's own resources; child: the same as its main). */
@@ -420,17 +458,34 @@ function tryReadSession(file: string): { entries: unknown[]; error?: string } {
 	}
 }
 
-function gradeChildren(trialDir: string, mainEntries: unknown[], forbidden: string[]): { children: ChildRecord[]; effs: Efficiency[]; quota: boolean; calls: number; unreadable?: string } {
+function gradeChildren(trialDir: string, mainEntries: unknown[], forbidden: string[]): { children: ChildRecord[]; effs: Efficiency[]; quota: boolean; calls: number; check: ChildSessionCheck; evidence?: string; unreadable?: string } {
 	const { calls, bySession } = launches(mainEntries);
 	let quota = false;
 	let unreadable: string | undefined;
-	const children = childSessions(trialDir).map((file) => {
+	const disk = childSessions(trialDir);
+	// Every child the main was told about must be one file on disk: a missing one could hide a leak, a refusal or cost.
+	const owner = new Map<string, { name?: string; agent?: string; model?: string }>();
+	const check: ChildSessionCheck = { reported: bySession.size, onDisk: disk.length, missing: [], ambiguous: [] };
+	let evidence: string | undefined;
+	for (const [reported, who] of bySession) {
+		const hit = childFileOf(trialDir, reported, disk);
+		const label = who.name ?? basename(reported);
+		if ("file" in hit) owner.set(hit.file, { ...owner.get(hit.file), ...who });
+		else if ("missing" in hit) {
+			check.missing.push(reported);
+			evidence ??= `the session of launched child ${label} (${reported}) is missing`;
+		} else {
+			check.ambiguous.push(reported);
+			evidence ??= `the session of launched child ${label} (${reported}) matches ${hit.ambiguous} session files`;
+		}
+	}
+	const children = disk.map((file) => {
 		const read = tryReadSession(file);
 		unreadable ??= read.error;
 		const entries = read.entries;
 		const eff = efficiency(entries, sessionWallMs(entries));
 		if (quotaInSession(entries)) quota = true;
-		const who = bySession.get(file) ?? [...bySession.entries()].find(([k]) => basename(k) === basename(file))?.[1] ?? {};
+		const who = owner.get(file) ?? {};
 		const stamp = lastCustom<ArmStamp>(entries, "exp-arm-stamp");
 		const leak = findLeak(entries, forbidden);
 		const child: ChildRecord = {
@@ -448,7 +503,7 @@ function gradeChildren(trialDir: string, mainEntries: unknown[], forbidden: stri
 		};
 		return { child, eff };
 	});
-	return { children: children.map((c) => c.child), effs: children.map((c) => c.eff), quota, calls, ...(unreadable ? { unreadable } : {}) };
+	return { children: children.map((c) => c.child), effs: children.map((c) => c.eff), quota, calls, check, ...(evidence ? { evidence } : {}), ...(unreadable ? { unreadable } : {}) };
 }
 
 function runAgent(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, trialDir: string, timeoutMs: number, suffix = "", onTimeout?: () => void, capped?: { eventBytes: number; stderrBytes: number; budget?: DiskBudget; halt?: AbortSignal }) {
@@ -566,10 +621,12 @@ function gradeTrialFiles(spec: { suite: Suite; task: Task; arm: string; n: numbe
 	let dispatch: Pick<TrialRecord, "children" | "childEfficiency" | "totalEfficiency" | "dispatch" | "armStamp"> = {};
 	let childLeak: string | undefined;
 	let mismatch: string | undefined;
+	let childEvidence: string | undefined;
 	let quota = raw.quota;
 	if (suite.dispatch) {
 		const graded = gradeChildren(trialDir, entries, forbiddenFor(suite, task));
 		unreadable ??= graded.unreadable;
+		childEvidence = graded.evidence;
 		const children = graded.children;
 		const childEfficiency = sumEfficiency(graded.effs);
 		const stats = lastCustom<{ launches?: number; blocked?: number; results?: number; maxConcurrentSeen?: number }>(entries, "exp-dispatch") ?? {};
@@ -597,12 +654,13 @@ function gradeTrialFiles(spec: { suite: Suite; task: Task; arm: string; n: numbe
 				aliveAfter: d?.aliveAfter ?? 0,
 				workspaceClosed: d?.workspaceClosed ?? false,
 				calls: graded.calls,
+				childSessions: graded.check,
 			},
 			...(main ? { armStamp: main } : {}),
 		};
 	}
 	const leak = g.leak ?? childLeak;
-	const invalid = raw.sandbox?.error ? `sandbox: ${raw.sandbox.error}` : unreadable ? unreadable : quota ? "quota" : !session ? "no_session" : eff.turns === 0 ? "no_turn" : leak ? `leak: ${leak}` : mismatch ? `arm_mismatch: ${mismatch}` : raw.dispatch?.error ? `rpc: ${raw.dispatch.error}` : undefined;
+	const invalid = raw.sandbox?.error ? `sandbox: ${raw.sandbox.error}` : unreadable ? unreadable : quota ? "quota" : !session ? "no_session" : eff.turns === 0 ? "no_turn" : leak ? `leak: ${leak}` : childEvidence ? `child_evidence: ${childEvidence}` : mismatch ? `arm_mismatch: ${mismatch}` : raw.dispatch?.error ? `rpc: ${raw.dispatch.error}` : undefined;
 	const record: TrialRecord = {
 		task: task.id,
 		kind: task.kind,

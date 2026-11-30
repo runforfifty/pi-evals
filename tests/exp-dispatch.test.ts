@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -208,7 +208,7 @@ test("grade: children are found under the trial's agent dir, named from the laun
 	assert.equal(r.childEfficiency?.cost, 2);
 	assert.equal(r.totalEfficiency?.cost, 2.75);
 	assert.equal(r.totalEfficiency?.wallMs, 90_000);
-	assert.deepEqual(r.dispatch, { launches: 1, blocked: 0, results: 1, maxConcurrentSeen: 1, waitedMs: 4000, leftover: 0, aliveAfter: 0, workspaceClosed: true, calls: 1 });
+	assert.deepEqual(r.dispatch, { launches: 1, blocked: 0, results: 1, maxConcurrentSeen: 1, waitedMs: 4000, leftover: 0, aliveAfter: 0, workspaceClosed: true, calls: 1, childSessions: { reported: 1, onDisk: 1, missing: [], ambiguous: [] } });
 	const sum = summarize([r], ["routed"]);
 	assert.equal(sum.arms[0].costPerTrial, 2.75);
 	assert.equal(sum.arms[0].childrenPerTrial, 1);
@@ -268,4 +268,31 @@ test("sweep: a trial's processes are found by agent dir, by work dir and as desc
 	} finally {
 		for (const p of [parent, inWork, other]) p.kill("SIGKILL");
 	}
+});
+
+test("grade: every child session the main reported must be on disk, matched uniquely, container paths included", () => {
+	// The main reports the child by its container path: it maps to the trial's agent dir.
+	const inBox = dispatchTrial();
+	const main = join(inBox.trialDir, "session", "main.jsonl");
+	writeFileSync(main, readFileSync(main, "utf8").replace(JSON.stringify(inBox.childFile), JSON.stringify("/exp/agent/sessions/--w--/c.jsonl")));
+	const ok = gradeTrial({ suite: inBox.s, task: inBox.s.tasks[0], arm: "routed", n: 1, trialDir: inBox.trialDir });
+	assert.equal(ok.valid, true, String(ok.invalid));
+	assert.equal(ok.children?.[0]?.name, "greeter");
+	assert.deepEqual(ok.dispatch?.childSessions, { reported: 1, onDisk: 1, missing: [], ambiguous: [] });
+	// A reported child whose session is gone: its leaks, refusals, arm and cost cannot be graded.
+	const gone = dispatchTrial();
+	rmSync(gone.childFile);
+	const r = gradeTrial({ suite: gone.s, task: gone.s.tasks[0], arm: "routed", n: 1, trialDir: gone.trialDir });
+	assert.equal(r.valid, false);
+	assert.match(r.invalid ?? "", /^child_evidence: the session of launched child greeter \(.*c\.jsonl\) is missing/);
+	assert.deepEqual(r.dispatch?.childSessions?.missing, [gone.childFile]);
+	// A report that matches no path and two files by name is not taken as either.
+	const two = dispatchTrial();
+	const twin = join(two.trialDir, "agent", "sessions", "--other--", "c.jsonl");
+	mkdirSync(join(twin, ".."), { recursive: true });
+	writeFileSync(twin, readFileSync(two.childFile));
+	const m = join(two.trialDir, "session", "main.jsonl");
+	writeFileSync(m, readFileSync(m, "utf8").replace(JSON.stringify(two.childFile), JSON.stringify("/moved/run/agent/sessions/x/c.jsonl")));
+	const amb = gradeTrial({ suite: two.s, task: two.s.tasks[0], arm: "routed", n: 1, trialDir: two.trialDir });
+	assert.match(amb.invalid ?? "", /^child_evidence: the session of launched child greeter .* matches 2 session files/);
 });
