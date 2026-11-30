@@ -141,7 +141,7 @@ in `dispatch.childSessions.unlaunched`), as does a reported child whose session 
 The hard backstops hold whatever the agents do:
 
 - `--pids-limit 4096` across the main, Herdr and every child;
-- `--memory` raised from 6 GiB to 3 GiB per pi that can run at once, `3 × (1 + maxConcurrent)` GiB (12 GiB for box 2's
+- `--memory` raised from 6 GiB to 3 GiB per pi the dispatch tool lets run at once, `3 × (1 + maxConcurrent)` GiB (12 GiB for box 2's
   3);
 - the model proxy's request cap, which is per trial token and now scales to `400 × (1 + maxLaunches)` for a dispatch
   trial. Main and children share one token, through the agent dir's dummy `auth.json`, and without the scaling the
