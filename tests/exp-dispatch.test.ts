@@ -296,3 +296,15 @@ test("grade: every child session the main reported must be on disk, matched uniq
 	const amb = gradeTrial({ suite: two.s, task: two.s.tasks[0], arm: "routed", n: 1, trialDir: two.trialDir });
 	assert.match(amb.invalid ?? "", /^child_evidence: the session of launched child greeter .* matches 2 session files/);
 });
+
+test("grade: a child session on disk that no subagent launch reported is an anomaly, and the trial is invalid", () => {
+	const t = dispatchTrial();
+	// Something in the trial ran pi with the trial's agent dir without the dispatch tool (a pane, a shell, a child).
+	const stray = join(t.trialDir, "agent", "sessions", "--w--", "stray.jsonl");
+	writeFileSync(stray, readFileSync(t.childFile));
+	const r = gradeTrial({ suite: t.s, task: t.s.tasks[0], arm: "routed", n: 1, trialDir: t.trialDir });
+	assert.equal(r.valid, false);
+	assert.match(r.invalid ?? "", /^dispatch_anomaly: 1 child session on disk was not launched through subagent \(stray\.jsonl\); 1 launched, 2 on disk/);
+	assert.deepEqual(r.dispatch?.childSessions, { reported: 1, onDisk: 2, missing: [], ambiguous: [], unlaunched: [stray] });
+	assert.equal(r.children?.length, 2, "the stray session is still graded and counted");
+});

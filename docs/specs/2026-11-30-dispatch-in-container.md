@@ -129,17 +129,22 @@ mapped by `containerPath`, so they must live under `vendor/` or `arms/`, as sing
 require. The extension path is `/opt/pi-evals/exp-dispatch.ts`, and the skills exclusion is
 `!/home/trial/.agents/skills/**`.
 
-**Limits.** `maxConcurrent` and `maxLaunches` are enforced as on the host, by `exp-dispatch.ts` in the main:
-`EXP_DISPATCH_MAX_CONCURRENT` and `EXP_DISPATCH_MAX_LAUNCHES` become container env, and the `tool_call` guard blocks a
-launch over either cap, a worktree launch, a persistent child, or a cwd outside `/work`. Children cannot launch
-children (`spawning.maxDepth: 1`). The container adds caps the host never had:
+**Limits.** `maxConcurrent`, `maxLaunches` and depth are limits on the dispatch tool, as on the host, so both arms
+are measured alike: `exp-dispatch.ts` in the main blocks a `subagent` or `subagent_resume` call over either cap, a
+worktree launch, a persistent child, or a cwd outside `/work`, and children cannot launch children
+(`spawning.maxDepth: 1`). They do not bound every agent a trial could start: main and children share one uid and one
+Herdr, so an agent with a shell can start a `pi` without the tool. That is caught, not prevented. Grading matches every
+child session on disk to a launch the main reported; a session no launch reported makes the trial invalid
+(`dispatch_anomaly`, listed in `dispatch.childSessions.unlaunched`), and so does a reported child whose session is
+missing or ambiguous (`child_evidence`). The hard backstops hold whatever the agents do:
 
 - `--pids-limit 4096` across the main, Herdr and every child;
 - `--memory` raised from 6 GiB to 3 GiB per pi that can run at once, `3 × (1 + maxConcurrent)` GiB (12 GiB for box 2's
   3);
 - the model proxy's request cap, which is per trial token and now scales to `400 × (1 + maxLaunches)` for a dispatch
   trial. Main and children share one token, through the agent dir's dummy `auth.json`, and without the scaling the
-  children would eat the main's single-agent budget.
+  children would eat the main's single-agent budget. Requests are counted one by one: each POST, and each client
+  message on a WebSocket, whose compression is never negotiated so its frames stay countable.
 
 **Network.** The policy holds for children by construction, not by configuration: a pane is a process in the same
 `--network none` namespace as the main. Its only way out is the loopback forwarder `entry.mjs` opens to `model.sock`,

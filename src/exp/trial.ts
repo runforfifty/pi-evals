@@ -420,6 +420,11 @@ export interface ChildSessionCheck {
 	missing: string[];
 	/** Reported sessions that match more than one file by name, and so none. */
 	ambiguous: string[];
+	/**
+	 * Sessions on disk no launch reported: an agent started with the trial's agent dir outside the dispatch tool, which
+	 * its caps never saw. Present only when there are some.
+	 */
+	unlaunched?: string[];
 }
 
 /**
@@ -458,7 +463,7 @@ function tryReadSession(file: string): { entries: unknown[]; error?: string } {
 	}
 }
 
-function gradeChildren(trialDir: string, mainEntries: unknown[], forbidden: string[]): { children: ChildRecord[]; effs: Efficiency[]; quota: boolean; calls: number; check: ChildSessionCheck; evidence?: string; unreadable?: string } {
+function gradeChildren(trialDir: string, mainEntries: unknown[], forbidden: string[]): { children: ChildRecord[]; effs: Efficiency[]; quota: boolean; calls: number; check: ChildSessionCheck; evidence?: string; anomaly?: string; unreadable?: string } {
 	const { calls, bySession } = launches(mainEntries);
 	let quota = false;
 	let unreadable: string | undefined;
@@ -479,6 +484,12 @@ function gradeChildren(trialDir: string, mainEntries: unknown[], forbidden: stri
 			evidence ??= `the session of launched child ${label} (${reported}) matches ${hit.ambiguous} session files`;
 		}
 	}
+	// The caps hold only for launches through the dispatch tool: any other agent that wrote a session is an anomaly.
+	const unlaunched = disk.filter((f) => !owner.has(f));
+	if (unlaunched.length) check.unlaunched = unlaunched;
+	const anomaly = unlaunched.length
+		? `${unlaunched.length} child session${unlaunched.length === 1 ? "" : "s"} on disk ${unlaunched.length === 1 ? "was" : "were"} not launched through subagent (${unlaunched.map((f) => basename(f)).join(", ")}); ${bySession.size} launched, ${disk.length} on disk`
+		: undefined;
 	const children = disk.map((file) => {
 		const read = tryReadSession(file);
 		unreadable ??= read.error;
@@ -503,7 +514,7 @@ function gradeChildren(trialDir: string, mainEntries: unknown[], forbidden: stri
 		};
 		return { child, eff };
 	});
-	return { children: children.map((c) => c.child), effs: children.map((c) => c.eff), quota, calls, check, ...(evidence ? { evidence } : {}), ...(unreadable ? { unreadable } : {}) };
+	return { children: children.map((c) => c.child), effs: children.map((c) => c.eff), quota, calls, check, ...(evidence ? { evidence } : {}), ...(anomaly ? { anomaly } : {}), ...(unreadable ? { unreadable } : {}) };
 }
 
 function runAgent(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, trialDir: string, timeoutMs: number, suffix = "", onTimeout?: () => void, capped?: { eventBytes: number; stderrBytes: number; budget?: DiskBudget; halt?: AbortSignal }) {
@@ -622,11 +633,13 @@ function gradeTrialFiles(spec: { suite: Suite; task: Task; arm: string; n: numbe
 	let childLeak: string | undefined;
 	let mismatch: string | undefined;
 	let childEvidence: string | undefined;
+	let anomaly: string | undefined;
 	let quota = raw.quota;
 	if (suite.dispatch) {
 		const graded = gradeChildren(trialDir, entries, forbiddenFor(suite, task));
 		unreadable ??= graded.unreadable;
 		childEvidence = graded.evidence;
+		anomaly = graded.anomaly;
 		const children = graded.children;
 		const childEfficiency = sumEfficiency(graded.effs);
 		const stats = lastCustom<{ launches?: number; blocked?: number; results?: number; maxConcurrentSeen?: number }>(entries, "exp-dispatch") ?? {};
@@ -660,7 +673,7 @@ function gradeTrialFiles(spec: { suite: Suite; task: Task; arm: string; n: numbe
 		};
 	}
 	const leak = g.leak ?? childLeak;
-	const invalid = raw.sandbox?.error ? `sandbox: ${raw.sandbox.error}` : unreadable ? unreadable : quota ? "quota" : !session ? "no_session" : eff.turns === 0 ? "no_turn" : leak ? `leak: ${leak}` : childEvidence ? `child_evidence: ${childEvidence}` : mismatch ? `arm_mismatch: ${mismatch}` : raw.dispatch?.error ? `rpc: ${raw.dispatch.error}` : undefined;
+	const invalid = raw.sandbox?.error ? `sandbox: ${raw.sandbox.error}` : unreadable ? unreadable : quota ? "quota" : !session ? "no_session" : eff.turns === 0 ? "no_turn" : leak ? `leak: ${leak}` : childEvidence ? `child_evidence: ${childEvidence}` : anomaly ? `dispatch_anomaly: ${anomaly}` : mismatch ? `arm_mismatch: ${mismatch}` : raw.dispatch?.error ? `rpc: ${raw.dispatch.error}` : undefined;
 	const record: TrialRecord = {
 		task: task.id,
 		kind: task.kind,
