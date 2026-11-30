@@ -251,6 +251,7 @@ process.stdin.on("data", (c) => {
   while ((i = buf.indexOf("\\n")) >= 0) {
     const cmd = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
     if (cmd.type !== "prompt") continue;
+    if (process.env.FAKE_HANG) { out({ type: "agent_start" }); continue; }
     if (cmd.message === "/exp-busy") {
       out({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "handled" } });
       out({ type: "extension_ui_request", id: "n", method: "notify", message: 'exp-busy {"busy":false}' });
@@ -263,14 +264,16 @@ process.stdin.on("data", (c) => {
 process.stdin.on("end", () => { if (!process.env.FAKE_NO_REPORT) process.stderr.write("${DISPATCH_REPORT_PREFIX}" + JSON.stringify({ ok: true, workspaceClosed: true, leftover: 2 }) + "\\n"); process.exit(0); });
 `;
 
-async function sandboxedDispatchTrial(o: { noReport?: boolean } = {}) {
+async function sandboxedDispatchTrial(o: { noReport?: boolean; hang?: boolean } = {}) {
 	const s = dispatchSuite();
+	// A 3 s deadline for the hanging main.
+	if (o.hang) s.tasks[0]!.timeout_min = 0.05;
 	const fixture = buildFixture(s, s.tasks[0]!, mkdtempSync(join(tempRoot, "fx-")));
 	const dir = mkdtempSync(join(tempRoot, "dk-"));
 	writeFileSync(join(dir, "main.cjs"), FAKE_MAIN);
 	const argvFile = join(dir, "argv.json");
 	// The runner execs the fake main (stdin and all); the diff container leaves a patch; everything else is quick.
-	const onRun = `case "$*" in *${IN.dispatch}*) FAKE_ARGV=${JSON.stringify(argvFile)} ${o.noReport ? "FAKE_NO_REPORT=1 " : ""}exec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(dir, "main.cjs"))} "$@";; esac
+	const onRun = `case "$*" in *${IN.dispatch}*) FAKE_ARGV=${JSON.stringify(argvFile)} ${o.noReport ? "FAKE_NO_REPORT=1 " : ""}${o.hang ? "FAKE_HANG=1 " : ""}exec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(dir, "main.cjs"))} "$@";; esac
 for x in "$@"; do case "$x" in *:/out) o="\${x%%:/out}"; : > "$o/diff.patch"; a=("$@"); printf '{"status":0,"head":"%s"}' "\${a[$(($#-2))]}" > "$o/state.json";; esac; done`;
 	const d = fakeDocker(dir, { quick: true, onRun });
 	let registered: number | undefined;
@@ -313,12 +316,23 @@ test("teardown: without the dispatch entry's report, leftover is not measured, n
 	assert.equal(r.dispatch?.aliveAfter, 0, "Docker confirmed the container gone");
 	const raw = JSON.parse(readFileSync(join(runDir, "trials", "t1", "bare", "1", "outcome.json"), "utf8"));
 	assert.equal(raw.dispatch.leftover, null);
+	assert.equal(r.dispatch?.teardown, "entry");
 	// A record without dispatch evidence at all is unmeasured too.
 	const trialDir = join(runDir, "trials", "t1", "bare", "1");
 	writeFileSync(join(trialDir, "outcome.json"), JSON.stringify({ ...raw, dispatch: undefined }));
 	const regraded = gradeTrial({ suite: dispatchSuite(), task: dispatchSuite().tasks[0]!, arm: "bare", n: 1, trialDir });
 	assert.equal(regraded.dispatch?.leftover, null);
 	assert.equal(regraded.dispatch?.aliveAfter, null);
+});
+
+test("teardown: a main stopped at its deadline is a timeout, force-removed, its leftover unmeasured but the trial graded", async () => {
+	const { r } = await sandboxedDispatchTrial({ hang: true });
+	assert.equal(r.timedOut, true);
+	assert.equal(r.invalid, undefined, "a timeout is a measured failure, as for a single agent");
+	assert.equal(r.outcome, true, "the check still grades what the tree holds");
+	assert.equal(r.dispatch?.teardown, "forced");
+	assert.equal(r.dispatch?.leftover, null, "the entry's cleanup never ran");
+	assert.equal(r.dispatch?.aliveAfter, 0, "Docker confirmed the container gone");
 });
 
 // --- exp check preflight ------------------------------------------------------------------------------------------

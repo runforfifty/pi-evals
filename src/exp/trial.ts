@@ -73,8 +73,13 @@ export interface DispatchRaw {
 	/** Processes of this trial alive after the sweep: should be 0; null: not measured (a runner Docker did not confirm gone). */
 	aliveAfter: number | null;
 	error?: string;
-	/** Why the teardown was not measured (no report from the dispatch entry): the trial is invalid. */
+	/** Why the teardown was not measured although the main ended on its own (no report from the dispatch entry): invalid. */
 	unmeasured?: string;
+	/**
+	 * Sandboxed trials: "entry" when the main ended on its own and the dispatch entry cleaned up, "forced" when the
+	 * container was force-removed (deadline, run stop, disk cap) and the entry's cleanup never ran.
+	 */
+	teardown?: "entry" | "forced";
 }
 
 /** What a session actually loaded, stamped by exp-dispatch.ts before its first run. */
@@ -113,6 +118,8 @@ export interface DispatchRecord {
 	workspaceClosed: boolean;
 	/** `subagent` and `subagent_resume` calls the main made. */
 	calls: number;
+	/** Sandboxed trials: how the container's processes ended (see DispatchRaw.teardown). */
+	teardown?: "entry" | "forced";
 	/** The reported child sessions against the files on disk. */
 	childSessions?: ChildSessionCheck;
 }
@@ -671,6 +678,7 @@ function gradeTrialFiles(spec: { suite: Suite; task: Task; arm: string; n: numbe
 				workspaceClosed: d?.workspaceClosed ?? false,
 				calls: graded.calls,
 				childSessions: graded.check,
+				...(d?.teardown ? { teardown: d.teardown } : {}),
 			},
 			...(main ? { armStamp: main } : {}),
 		};
@@ -842,8 +850,11 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 			// Measured only from the entry's report; without one the teardown is unknown, not clean. Nothing is alive
 			// once Docker confirmed the container gone; otherwise that is unknown too.
 			const leftover = rep?.ok && typeof rep.leftover === "number" && Number.isInteger(rep.leftover) && rep.leftover >= 0 ? rep.leftover : null;
-			const unmeasured = rpc && !entryError && leftover === null ? (rep ? "the dispatch entry's teardown report has no leftover count" : "no teardown report from the dispatch entry") : undefined;
-			dispatch = { waitedMs: rpc?.waitedMs ?? 0, probes: rpc?.probes ?? 0, workspaceClosed: rep?.workspaceClosed === true, leftover, aliveAfter: stopped ? 0 : null, ...(entryError ?? rpc?.error ? { error: entryError ?? rpc?.error } : {}), ...(unmeasured ? { unmeasured } : {}) };
+			// A container force-removed (deadline, run stop, disk cap) never ran the entry's cleanup: its leftover is
+			// unknown, which is no reason to drop a timeout. A main that ended on its own must have a report.
+			const forced = Boolean(rpc?.timedOut || halt.signal.aborted);
+			const unmeasured = rpc && !forced && !entryError && leftover === null ? (rep ? "the dispatch entry's teardown report has no leftover count" : "no teardown report from the dispatch entry") : undefined;
+			dispatch = { waitedMs: rpc?.waitedMs ?? 0, probes: rpc?.probes ?? 0, workspaceClosed: rep?.workspaceClosed === true, leftover, aliveAfter: stopped ? 0 : null, teardown: forced ? "forced" : "entry", ...(entryError ?? rpc?.error ? { error: entryError ?? rpc?.error } : {}), ...(unmeasured ? { unmeasured } : {}) };
 		}
 		return { r, followedUp, diskOver: fin.over, dispatch, sandbox: { modelRequests: sb.proxy.requests(key), execRuns: sb.broker.runs(key), stopped, ...(error ? { error } : {}), ...(fin.over ? { disk: { growth: fin.growth } } : {}) } };
 	} finally {
