@@ -80,6 +80,8 @@ export interface DispatchRaw {
 	 * container was force-removed (deadline, run stop, disk cap) and the entry's cleanup never ran.
 	 */
 	teardown?: "entry" | "forced";
+	/** A forced teardown's cause: the trial's deadline, the exit grace after the runner closed stdin, or an abort. */
+	forcedBy?: "deadline" | "exit-grace" | "abort";
 }
 
 /** What a session actually loaded, stamped by exp-dispatch.ts before its first run. */
@@ -118,8 +120,9 @@ export interface DispatchRecord {
 	workspaceClosed: boolean;
 	/** `subagent` and `subagent_resume` calls the main made. */
 	calls: number;
-	/** Sandboxed trials: how the container's processes ended (see DispatchRaw.teardown). */
+	/** Sandboxed trials: how the container's processes ended (see DispatchRaw.teardown and forcedBy). */
 	teardown?: "entry" | "forced";
+	forcedBy?: "deadline" | "exit-grace" | "abort";
 	/** The reported child sessions against the files on disk. */
 	childSessions?: ChildSessionCheck;
 }
@@ -188,6 +191,8 @@ export interface TrialSandbox {
 	docker?: string;
 	/** How long to wait for Docker to confirm a runner container gone (default 60 s). */
 	confirmMs?: number;
+	/** How long a dispatch main gets to exit after its stdin closes before it is force-removed (default 60 s). */
+	rpcExitMs?: number;
 	/** The run's disk budget, shared by its trials, and the per-trial caps. */
 	budget?: DiskBudget;
 	limits?: Partial<GradeLimits>;
@@ -690,6 +695,7 @@ function gradeTrialFiles(spec: { suite: Suite; task: Task; arm: string; n: numbe
 				calls: graded.calls,
 				childSessions: graded.check,
 				...(d?.teardown ? { teardown: d.teardown } : {}),
+				...(d?.forcedBy ? { forcedBy: d.forcedBy } : {}),
 			},
 			...(main ? { armStamp: main } : {}),
 		};
@@ -812,7 +818,7 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 				};
 				const capped = { eventBytes: limits.eventBytes, stderrBytes: limits.stderrBytes, budget: sb.budget };
 				if (suite.dispatch) {
-					rpc = await runRpc({ bin: docker, args, cwd: t.workDir, env: launchEnv, trialDir: t.trialDir, timeoutMs: Math.max(0, deadline - Date.now()), prompt: task.prompt.trim(), followUp: suite.followUp, capped, halt: halt.signal, onKill: onTimeout });
+					rpc = await runRpc({ bin: docker, args, cwd: t.workDir, env: launchEnv, trialDir: t.trialDir, timeoutMs: Math.max(0, deadline - Date.now()), prompt: task.prompt.trim(), followUp: suite.followUp, capped, halt: halt.signal, onKill: onTimeout, ...(sb.rpcExitMs !== undefined ? { exitMs: sb.rpcExitMs } : {}) });
 					return { exit: rpc.exit, signal: rpc.signal, timedOut: rpc.timedOut };
 				}
 				return await runAgent(docker, args, t.workDir, launchEnv, t.trialDir, Math.max(0, deadline - Date.now()), suffix, onTimeout, { ...capped, halt: halt.signal });
@@ -863,9 +869,11 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 			const leftover = rep?.ok && typeof rep.leftover === "number" && Number.isInteger(rep.leftover) && rep.leftover >= 0 ? rep.leftover : null;
 			// A container force-removed (deadline, run stop, disk cap) never ran the entry's cleanup: its leftover is
 			// unknown, which is no reason to drop a timeout. A main that ended on its own must have a report.
-			const forced = Boolean(rpc?.timedOut || halt.signal.aborted);
+			// Whatever made the runner kill the main forced the removal (onKill removes the container), the exit grace too.
+			const forcedBy = rpc?.forcedStop ?? (halt.signal.aborted ? "abort" : undefined);
+			const forced = forcedBy !== undefined;
 			const unmeasured = rpc && !forced && !entryError && leftover === null ? (rep ? "the dispatch entry's teardown report has no leftover count" : "no teardown report from the dispatch entry") : undefined;
-			dispatch = { waitedMs: rpc?.waitedMs ?? 0, probes: rpc?.probes ?? 0, workspaceClosed: rep?.workspaceClosed === true, leftover, aliveAfter: stopped ? 0 : null, teardown: forced ? "forced" : "entry", ...(entryError ?? rpc?.error ? { error: entryError ?? rpc?.error } : {}), ...(unmeasured ? { unmeasured } : {}) };
+			dispatch = { waitedMs: rpc?.waitedMs ?? 0, probes: rpc?.probes ?? 0, workspaceClosed: rep?.workspaceClosed === true, leftover, aliveAfter: stopped ? 0 : null, teardown: forced ? "forced" : "entry", ...(forcedBy ? { forcedBy } : {}), ...(entryError ?? rpc?.error ? { error: entryError ?? rpc?.error } : {}), ...(unmeasured ? { unmeasured } : {}) };
 		}
 		return { r, followedUp, diskOver: fin.over, dispatch, sandbox: { modelRequests: sb.proxy.requests(key), execRuns: sb.broker.runs(key), stopped, ...(error ? { error } : {}), ...(fin.over ? { disk: { growth: fin.growth } } : {}) } };
 	} finally {

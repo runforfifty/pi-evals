@@ -28,6 +28,8 @@ export interface RpcRun {
 	error?: string;
 	/** The end of the main's stderr. */
 	stderrTail: string;
+	/** Why the runner killed the main, if it did: its deadline, its exit grace after stdin closed, or an abort (halt). */
+	forcedStop?: "deadline" | "exit-grace" | "abort";
 }
 
 export interface RpcOptions {
@@ -78,9 +80,10 @@ export function runRpc(o: RpcOptions): Promise<RpcRun> {
 			child.stdin.write(`${JSON.stringify(record)}\n`);
 		};
 		let killed = false;
-		const kill = () => {
+		const kill = (why: NonNullable<RpcRun["forcedStop"]>) => {
 			if (killed) return;
 			killed = true;
+			r.forcedStop = why;
 			o.onKill?.();
 			for (const [signal, after] of [["SIGTERM", 0], ["SIGKILL", 10_000]] as const) {
 				setTimeout(() => {
@@ -94,7 +97,7 @@ export function runRpc(o: RpcOptions): Promise<RpcRun> {
 			phase = "closing";
 			if (grace) clearTimeout(grace);
 			child.stdin.end();
-			killTimer = setTimeout(kill, o.exitMs ?? 60_000);
+			killTimer = setTimeout(() => kill("exit-grace"), o.exitMs ?? 60_000);
 			killTimer.unref();
 		};
 		const fail = (error: string) => {
@@ -178,15 +181,15 @@ export function runRpc(o: RpcOptions): Promise<RpcRun> {
 			}
 		});
 		child.stdin.on("error", () => {});
-		const stopNow = (timedOut: boolean) => {
-			if (timedOut) r.timedOut = true;
+		const stopNow = (why: "deadline" | "abort") => {
+			if (why === "deadline") r.timedOut = true;
 			if (busySince !== undefined) r.waitedMs += Date.now() - busySince;
 			busySince = undefined;
 			phase = "closing";
-			kill();
+			kill(why);
 		};
-		const timer = setTimeout(() => stopNow(true), o.timeoutMs);
-		const onHalt = () => stopNow(false);
+		const timer = setTimeout(() => stopNow("deadline"), o.timeoutMs);
+		const onHalt = () => stopNow("abort");
 		if (o.halt?.aborted) queueMicrotask(onHalt);
 		else o.halt?.addEventListener("abort", onHalt, { once: true });
 		child.on("error", reject);

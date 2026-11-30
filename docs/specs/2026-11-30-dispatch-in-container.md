@@ -177,8 +177,10 @@ boundary.
   (`dispatch.teardown: "entry"`), the container exits, and `--rm` plus `confirmGone` by id remove it. A main that ended
   on its own with no report, or a report without a count, makes the trial invalid (`dispatch_unmeasured`): `leftover`
   is `null`, never 0.
-- *Forced:* at the deadline, the run's stop or a disk cap, `docker rm -f` removes the container by id and the entry's
-  cleanup never runs (`dispatch.teardown: "forced"`, `leftover: null`). A timeout is still graded as a timeout; a run
+- *Forced:* whenever the RPC driver kills the main (at the deadline, when it has not exited within the grace after
+  stdin closed, or on an abort: the run's stop or a disk cap), `docker rm -f` removes the container by id and the
+  entry's cleanup never runs (`dispatch.teardown: "forced"`, `dispatch.forcedBy`: `deadline`, `exit-grace` or
+  `abort`; `leftover: null`). A timeout is still graded as a timeout; a run
   stop or disk cap already makes the trial invalid.
 
 Either way, removing the container ends every process of the trial, children included, so `aliveAfter` is 0 exactly

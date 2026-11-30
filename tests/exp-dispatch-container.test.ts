@@ -261,10 +261,10 @@ process.stdin.on("data", (c) => {
     }
   }
 });
-process.stdin.on("end", () => { if (!process.env.FAKE_NO_REPORT) process.stderr.write("${DISPATCH_REPORT_PREFIX}" + JSON.stringify({ ok: true, workspaceClosed: true, leftover: 2 }) + "\\n"); process.exit(0); });
+process.stdin.on("end", () => { if (process.env.FAKE_LINGER) { setInterval(() => {}, 1000); return; } if (!process.env.FAKE_NO_REPORT) process.stderr.write("${DISPATCH_REPORT_PREFIX}" + JSON.stringify({ ok: true, workspaceClosed: true, leftover: 2 }) + "\\n"); process.exit(0); });
 `;
 
-async function sandboxedDispatchTrial(o: { noReport?: boolean; hang?: boolean } = {}) {
+async function sandboxedDispatchTrial(o: { noReport?: boolean; hang?: boolean; linger?: boolean } = {}) {
 	const s = dispatchSuite();
 	// A 3 s deadline for the hanging main.
 	if (o.hang) s.tasks[0]!.timeout_min = 0.05;
@@ -273,13 +273,13 @@ async function sandboxedDispatchTrial(o: { noReport?: boolean; hang?: boolean } 
 	writeFileSync(join(dir, "main.cjs"), FAKE_MAIN);
 	const argvFile = join(dir, "argv.json");
 	// The runner execs the fake main (stdin and all); the diff container leaves a patch; everything else is quick.
-	const onRun = `case "$*" in *${IN.dispatch}*) FAKE_ARGV=${JSON.stringify(argvFile)} ${o.noReport ? "FAKE_NO_REPORT=1 " : ""}${o.hang ? "FAKE_HANG=1 " : ""}exec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(dir, "main.cjs"))} "$@";; esac
+	const onRun = `case "$*" in *${IN.dispatch}*) FAKE_ARGV=${JSON.stringify(argvFile)} ${o.noReport ? "FAKE_NO_REPORT=1 " : ""}${o.hang ? "FAKE_HANG=1 " : ""}${o.linger ? "FAKE_LINGER=1 " : ""}exec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(dir, "main.cjs"))} "$@";; esac
 for x in "$@"; do case "$x" in *:/out) o="\${x%%:/out}"; : > "$o/diff.patch"; a=("$@"); printf '{"status":0,"head":"%s"}' "\${a[$(($#-2))]}" > "$o/state.json";; esac; done`;
 	const d = fakeDocker(dir, { quick: true, onRun });
 	let registered: number | undefined;
 	const sandbox = {
 		runId: "r", user: "501:20", env: { PATH: process.env.PATH }, checkDaemon: async () => undefined,
-		image: "runner:2", docker: d.bin, confirmMs: 800, sockets: { kind: "dir", path: "/tmp/pi-evals-s" },
+		image: "runner:2", docker: d.bin, confirmMs: 800, rpcExitMs: 500, sockets: { kind: "dir", path: "/tmp/pi-evals-s" },
 		proxy: { endpoint: { kind: "unix", path: "/x" }, register: (_k: string, max?: number) => ((registered = max), "m"), unregister() {}, requests: () => 7, close: async () => {} },
 		broker: { endpoint: { kind: "unix", path: "/y" }, register: () => "e", unregister: async () => ({ confirmed: true, leftovers: [] }), runs: () => 0, close: async () => {} },
 	} as unknown as TrialSandbox;
@@ -331,8 +331,19 @@ test("teardown: a main stopped at its deadline is a timeout, force-removed, its 
 	assert.equal(r.invalid, undefined, "a timeout is a measured failure, as for a single agent");
 	assert.equal(r.outcome, true, "the check still grades what the tree holds");
 	assert.equal(r.dispatch?.teardown, "forced");
+	assert.equal(r.dispatch?.forcedBy, "deadline");
 	assert.equal(r.dispatch?.leftover, null, "the entry's cleanup never ran");
 	assert.equal(r.dispatch?.aliveAfter, 0, "Docker confirmed the container gone");
+});
+
+test("teardown: a main that outlives its exit grace is force-removed, recorded as such, and graded", async () => {
+	const { r } = await sandboxedDispatchTrial({ linger: true });
+	assert.equal(r.timedOut, false);
+	assert.equal(r.invalid, undefined, String(r.invalid));
+	assert.equal(r.dispatch?.teardown, "forced");
+	assert.equal(r.dispatch?.forcedBy, "exit-grace");
+	assert.equal(r.dispatch?.leftover, null);
+	assert.equal(r.dispatch?.aliveAfter, 0);
 });
 
 // --- exp check preflight ------------------------------------------------------------------------------------------

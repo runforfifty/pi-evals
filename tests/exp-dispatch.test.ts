@@ -112,7 +112,7 @@ process.stdin.on("data", (c) => {
     }
   }
 });
-process.stdin.on("end", () => process.exit(0));
+process.stdin.on("end", () => (process.env.FAKE_LINGER ? setInterval(() => {}, 1000) : process.exit(0)));
 `;
 
 function fakeRpc() {
@@ -143,6 +143,22 @@ test("rpc: a probe pi does not treat as a command stops the trial; the timeout k
 	const hang = await runRpc({ bin: join(dir, "pi"), args: [], cwd: dir, env: { ...process.env, FAKE_HANG: "1" }, trialDir: dir, timeoutMs: 300, prompt: "task" });
 	assert.equal(hang.timedOut, true);
 	assert.equal(hang.signal, "SIGTERM");
+	assert.equal(hang.forcedStop, "deadline");
+});
+
+test("rpc: every forced stop is recorded with its cause: the deadline, the exit grace after stdin closed, or an abort", async () => {
+	const dir = fakeRpc();
+	const kills: string[] = [];
+	const linger = await runRpc({ bin: join(dir, "pi"), args: [], cwd: dir, env: { ...process.env, FAKE_LINGER: "1" }, trialDir: dir, timeoutMs: 20_000, prompt: "task", graceMs: 50, exitMs: 300, onKill: () => kills.push("grace") });
+	assert.equal(linger.timedOut, false);
+	assert.equal(linger.forcedStop, "exit-grace");
+	assert.deepEqual(kills, ["grace"]);
+	const halt = new AbortController();
+	setTimeout(() => halt.abort("disk cap"), 300);
+	const aborted = await runRpc({ bin: join(dir, "pi"), args: [], cwd: dir, env: { ...process.env, FAKE_HANG: "1" }, trialDir: dir, timeoutMs: 20_000, prompt: "task", halt: halt.signal });
+	assert.equal(aborted.forcedStop, "abort");
+	const clean = await runRpc({ bin: join(dir, "pi"), args: [], cwd: dir, env: process.env, trialDir: dir, timeoutMs: 20_000, prompt: "task", graceMs: 50 });
+	assert.equal(clean.forcedStop, undefined, "a main that exits on its own was not forced");
 });
 
 const line = (o: unknown) => `${JSON.stringify(o)}\n`;
