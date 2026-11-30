@@ -4,10 +4,12 @@
  * probes what that pane sees. Only an image that passes runs dispatch trials. Also the reader of the dispatch entry's
  * report line.
  */
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { type CheckDaemon, confirmGone, createChecked, dockerAsync, IN, MODEL_PORT, ownerId, runnerContext } from "./container.ts";
+import type { Suite } from "../task.ts";
+import { type CheckDaemon, confirmGone, createChecked, dockerAsync, IN, MODEL_PORT, ownerId, runnerContext, runnerImageTag } from "./container.ts";
 
 /** Image labels the runner Dockerfile sets. */
 export const HERDR_LABEL = "pi-evals.herdr-version";
@@ -96,6 +98,49 @@ export function dispatchReport(text: string): DispatchReport | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+/**
+ * `exp check`'s dispatch line and whether it passes. A sandboxed run's Herdr is the runner image's: the image must carry
+ * the Herdr label (an r2 image), and the host's herdr is never run. Only `--unsafe-host` needs a host herdr. Both need
+ * the vendored pi-herdr-agents with its dependencies.
+ */
+export function dispatchPreflight(suite: Suite, o: { unsafeHost?: boolean; herdrBin?: string; image?: string; docker?: string; env?: NodeJS.ProcessEnv } = {}): { ok: boolean; line: string } {
+	if (!suite.dispatch) return { ok: true, line: "" };
+	const quiet = (bin: string, args: string[]) => {
+		try {
+			return execFileSync(bin, args, { encoding: "utf8", env: o.env, stdio: ["ignore", "pipe", "ignore"], timeout: 60_000 }).trim();
+		} catch {
+			return "";
+		}
+	};
+	let herdr: string;
+	let herdrOk: boolean;
+	if (o.unsafeHost) {
+		const v = quiet(o.herdrBin ?? "herdr", ["--version"]);
+		herdrOk = Boolean(v);
+		herdr = v ? `${v} (host)` : "herdr NOT FOUND";
+	} else {
+		const hostPi = o.image ? "" : quiet("pi", ["--version"]);
+		const image = o.image ?? (hostPi ? runnerImageTag(hostPi) : undefined);
+		if (!image) {
+			herdrOk = false;
+			herdr = "no runner image (pass --runner-image, or install pi so its version names one)";
+		} else {
+			const r = spawnSync(o.docker ?? "docker", ["image", "inspect", "-f", `{{index .Config.Labels "${HERDR_LABEL}"}}`, image], { encoding: "utf8", env: o.env, stdio: ["ignore", "pipe", "ignore"], timeout: 60_000 });
+			const v = (r.stdout ?? "").trim();
+			herdrOk = r.status === 0 && Boolean(v) && v !== "<no value>";
+			herdr = r.status !== 0 ? `runner image ${image} NOT FOUND (pi-evals exp image build)` : herdrOk ? `herdr ${v} in ${image}` : `runner image ${image} has NO Herdr (no ${HERDR_LABEL} label): rebuild it with pi-evals exp image build`;
+		}
+	}
+	const root = suite.dispatch.herdrAgents;
+	const pkg = join(root, "package.json");
+	let version: string | undefined;
+	try {
+		version = existsSync(pkg) ? (JSON.parse(readFileSync(pkg, "utf8")) as { version?: string }).version : undefined;
+	} catch {}
+	const deps = existsSync(join(root, "node_modules", "@nubl", "maestro"));
+	return { ok: herdrOk && deps, line: `dispatch: ${herdr} · pi-herdr-agents ${version ?? "?"}${deps ? "" : " WITHOUT node_modules"} · max ${suite.dispatch.maxConcurrent} at once, ${suite.dispatch.maxLaunches} launches` };
 }
 
 const label = async (docker: string, image: string, key: string, env?: NodeJS.ProcessEnv) => {

@@ -10,11 +10,13 @@ import { experimentsDir, fixturesDir, readResults, readRun, regradeRun, runExper
 import { show } from "./show.ts";
 import { latestRecords } from "./summary.ts";
 import { buildRunnerImage } from "./sandbox/container.ts";
+import { dispatchPreflight } from "./sandbox/dispatch-check.ts";
 import { loadSuite } from "./task.ts";
 import { applyUiAnswer, uiSummary, writeUiReview } from "./ui-review.ts";
 import { gate } from "./validity.ts";
 
-export const EXP_USAGE = `  pi-evals exp check <suite> [--task id]... [--rebuild] [--ref-runs N]
+export const EXP_USAGE = `  pi-evals exp check <suite> [--task id]... [--rebuild] [--ref-runs N] [--runner-image <tag>] [--unsafe-host [--herdr <bin>]]
+      (a dispatch suite's Herdr is checked in the runner image; with --unsafe-host on the host)
   pi-evals exp run <suite> --arms a,b --k N [--tasks a,b] [--parallel N] [--run-id id] [--pi <bin>] [--herdr <bin>] [--rerun <reason>]
                    [--auth <auth.json>] [--runner-image <tag>] [--unsafe-host]
       (trials run sandboxed in the runner image; --unsafe-host runs them on the host as you, macOS only)
@@ -53,16 +55,11 @@ export async function expMain(args: string[]): Promise<number> {
 		let failed = 0;
 		let preflight = true;
 		if (suite.dispatch) {
-			// A dispatch suite also needs Herdr and the vendored pi-herdr-agents the main loads.
-			let herdr = "";
-			try {
-				herdr = execFileSync(flag(rest, "--herdr") ?? "herdr", ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-			} catch {}
-			const pkg = join(suite.dispatch.herdrAgents, "package.json");
-			const version = existsSync(pkg) ? (JSON.parse(readFileSync(pkg, "utf8")) as { version?: string }).version : undefined;
-			const deps = existsSync(join(suite.dispatch.herdrAgents, "node_modules", "@nubl", "maestro"));
-			process.stdout.write(`dispatch: ${herdr || "herdr NOT FOUND"} · pi-herdr-agents ${version ?? "?"}${deps ? "" : " WITHOUT node_modules"} · max ${suite.dispatch.maxConcurrent} at once, ${suite.dispatch.maxLaunches} launches\n`);
-			preflight = Boolean(herdr && deps);
+			// A dispatch suite also needs Herdr (the runner image's; the host's only for --unsafe-host) and the vendored
+			// pi-herdr-agents the main loads.
+			const p = dispatchPreflight(suite, { unsafeHost: rest.includes("--unsafe-host"), herdrBin: flag(rest, "--herdr"), image: flag(rest, "--runner-image") });
+			process.stdout.write(`${p.line}\n`);
+			preflight = p.ok;
 		}
 		for (const task of tasks) {
 			process.stdout.write(`${task.id} (${task.kind})\n`);

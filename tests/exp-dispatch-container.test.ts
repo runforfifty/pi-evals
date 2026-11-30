@@ -10,7 +10,7 @@ import { after, test } from "node:test";
 
 import { sandboxRefusal } from "../src/exp/run.ts";
 import { IN, imageId, MODEL_PORT, runnerImageTag, trialDockerArgs, type TrialContainer } from "../src/exp/sandbox/container.ts";
-import { DISPATCH_REPORT_PREFIX, dispatchReport, dispatchSelfCheck, expDispatchSha, HERDR_LABEL, type SelfCheckReport, selfCheckDockerArgs, selfCheckRefusal } from "../src/exp/sandbox/dispatch-check.ts";
+import { DISPATCH_REPORT_PREFIX, dispatchPreflight, dispatchReport, dispatchSelfCheck, expDispatchSha, HERDR_LABEL, type SelfCheckReport, selfCheckDockerArgs, selfCheckRefusal } from "../src/exp/sandbox/dispatch-check.ts";
 import { buildFixture } from "../src/exp/fixture.ts";
 import { loadSuite } from "../src/exp/task.ts";
 import { dispatchAgentFiles, dispatchArgs, runTrial, type TrialSandbox } from "../src/exp/trial.ts";
@@ -278,6 +278,40 @@ for x in "$@"; do case "$x" in *:/out) o="\${x%%:/out}"; : > "$o/diff.patch"; a=
 	assert.deepEqual({ leftover: r.dispatch?.leftover, aliveAfter: r.dispatch?.aliveAfter, workspaceClosed: r.dispatch?.workspaceClosed, launches: r.dispatch?.launches }, { leftover: 2, aliveAfter: 0, workspaceClosed: true, launches: 1 });
 	const outcome = JSON.parse(readFileSync(join(trialDir, "outcome.json"), "utf8"));
 	assert.equal(outcome.sandbox.modelRequests, 7);
+});
+
+// --- exp check preflight ------------------------------------------------------------------------------------------
+
+test("exp check: a sandboxed dispatch preflight reads Herdr from the runner image, never the host; --unsafe-host needs host herdr", () => {
+	const s = dispatchSuite();
+	mkdirSync(join(s.dispatch!.herdrAgents, "node_modules", "@nubl", "maestro"), { recursive: true });
+	writeFileSync(join(s.dispatch!.herdrAgents, "package.json"), JSON.stringify({ version: "3.12.1" }));
+	const dir = mkdtempSync(join(tempRoot, "pf-"));
+	const marker = join(dir, "host-herdr-ran");
+	const hostHerdr = join(dir, "herdr");
+	writeFileSync(hostHerdr, `#!/bin/sh\ntouch ${JSON.stringify(marker)}\necho "herdr 0.9.4"\n`);
+	chmodSync(hostHerdr, 0o755);
+	const r2 = selfCheckDocker({ label: "0.9.5" });
+	const sandboxed = dispatchPreflight(s, { image: "pi-evals-runner:1.6.1-r2", docker: r2.bin, herdrBin: hostHerdr });
+	assert.equal(sandboxed.ok, true, sandboxed.line);
+	assert.match(sandboxed.line, /herdr 0\.9\.5 in pi-evals-runner:1\.6\.1-r2 · pi-herdr-agents 3\.12\.1 · max 2 at once, 5 launches/);
+	assert.ok(!existsSync(marker), "a sandboxed preflight never runs the host's herdr");
+	const missing = dispatchPreflight(s, { image: "pi-evals-runner:1.6.1-r2", docker: r2.bin, herdrBin: join(dir, "nowhere") });
+	assert.equal(missing.ok, true, "no host herdr is needed for a sandboxed run");
+	const r1 = dispatchPreflight(s, { image: "pi-evals-runner:1.6.1-r1", docker: selfCheckDocker({ label: "" }).bin });
+	assert.equal(r1.ok, false);
+	assert.match(r1.line, /pi-evals-runner:1\.6\.1-r1 has NO Herdr.*pi-evals exp image build/);
+	const gone = dispatchPreflight(s, { image: "pi-evals-runner:1.6.1-r2", docker: selfCheckDocker({}).bin });
+	assert.equal(gone.ok, false);
+	assert.match(gone.line, /pi-evals-runner:1\.6\.1-r2 NOT FOUND/);
+	const host = dispatchPreflight(s, { unsafeHost: true, herdrBin: hostHerdr, docker: selfCheckDocker({}).bin });
+	assert.equal(host.ok, true, host.line);
+	assert.match(host.line, /^dispatch: herdr 0\.9\.4 \(host\)/);
+	const noHost = dispatchPreflight(s, { unsafeHost: true, herdrBin: join(dir, "nowhere") });
+	assert.equal(noHost.ok, false);
+	assert.match(noHost.line, /herdr NOT FOUND/);
+	rmSync(join(s.dispatch!.herdrAgents, "node_modules"), { recursive: true });
+	assert.match(dispatchPreflight(s, { image: "x-r2", docker: r2.bin }).line, /WITHOUT node_modules/);
 });
 
 // --- real Docker ---------------------------------------------------------------------------------------------------
