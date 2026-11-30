@@ -4,13 +4,17 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { arch, homedir } from "node:os";
+import { zstdDecompressSync } from "node:zlib";
 import { join } from "node:path";
 import { after, test } from "node:test";
 
 import { openSandbox, sandboxRefusal } from "../src/exp/run.ts";
 import { dummyAccessToken, dummyAuthJson } from "../src/exp/sandbox/model-proxy.ts";
-import { IN, imageId, MODEL_PORT, runnerImageTag, trialDockerArgs, type TrialContainer } from "../src/exp/sandbox/container.ts";
+import { dispatchMemory, IN, imageId, isolationArgs, MODEL_PORT, runnerImageTag, trialDockerArgs, type TrialContainer } from "../src/exp/sandbox/container.ts";
 import { DISPATCH_REPORT_PREFIX, dispatchPreflight, dispatchReport, dispatchSelfCheck, expDispatchSha, HERDR_LABEL, type SelfCheckReport, selfCheckDockerArgs, selfCheckRefusal } from "../src/exp/sandbox/dispatch-check.ts";
 import { buildFixture } from "../src/exp/fixture.ts";
 import { loadSuite } from "../src/exp/task.ts";
@@ -75,7 +79,7 @@ process.exit(0);
 	return { bin, calls };
 }
 
-const check = (docker: string, user = "501:20") => dispatchSelfCheck({ docker, image: "pi-evals-runner:x-r2", user, runId: "r1", checkDaemon: async () => undefined, confirmMs: 500 });
+const check = (docker: string, user = "501:20") => dispatchSelfCheck({ docker, image: "pi-evals-runner:x-r2", user, runId: "r1", dispatch: { maxConcurrent: 2, maxLaunches: 5 }, checkDaemon: async () => undefined, confirmMs: 500 });
 
 // --- 1. past the guard ---------------------------------------------------------------------------------------------
 
@@ -87,13 +91,22 @@ test("guard: a dispatch suite graded in containers is not refused outright, and 
 	assert.equal(r.herdr, "herdr 0.9.5");
 	assert.deepEqual(r.child.interfaces, ["lo"]);
 	const run = d.calls().find((c) => c[0] === "run") ?? [];
-	assert.deepEqual(run, selfCheckDockerArgs({ name: run[run.indexOf("--name") + 1] as string, image: "pi-evals-runner:x-r2", user: "501:20", runId: "r1" }));
+	assert.deepEqual(run, selfCheckDockerArgs({ name: run[run.indexOf("--name") + 1] as string, image: "pi-evals-runner:x-r2", user: "501:20", runId: "r1", dispatch: { maxConcurrent: 2, maxLaunches: 5 } }));
 	const at = (flag: string) => run[run.indexOf(flag) + 1];
 	assert.equal(at("--network"), "none");
 	assert.equal(at("--user"), "501:20");
 	assert.ok(run.includes("--read-only") && run.includes("--cap-drop") && run.includes("no-new-privileges"));
 	assert.ok(!run.includes("-v"), "the self-check mounts nothing from the host");
-	assert.deepEqual(run.slice(-3), ["node", IN.dispatch, "--self-check"]);
+	assert.deepEqual(run.slice(-5), ["node", IN.entry, "node", IN.dispatch, "--self-check"], "the trial's entry chain");
+	// The isolation flags and the env are the trial container's own, assembled by the same code.
+	const shared = isolationArgs({ user: "501:20", memory: dispatchMemory(2) });
+	const at0 = run.indexOf("--network");
+	assert.deepEqual(run.slice(at0, at0 + shared.length), shared);
+	const trial = trialDockerArgs(spec({ dispatch: { maxConcurrent: 2, maxLaunches: 5 } }), []).args;
+	const t0 = trial.indexOf("--network");
+	assert.deepEqual(trial.slice(t0, t0 + shared.length), shared);
+	const envOf = (a: string[]) => a.flatMap((x, i) => (a[i - 1] === "-e" ? [x] : [])).sort();
+	assert.deepEqual(envOf(run), envOf(trial));
 	// 0:0 is created, checked and only then started, as the runner is.
 	const root = selfCheckDocker({ label: "0.9.5", report: `${JSON.stringify(passing({ child: { ...passing().child!, uid: 0 } }))}\n` });
 	await check(root.bin, "0:0");
@@ -140,6 +153,8 @@ test("herdr down: the run is refused with the step and reason; an image without 
 	assert.equal(old.calls().filter((c) => c[0] === "run").length, 0, "no self-check container for an image without Herdr");
 	const silent = selfCheckDocker({ label: "0.9.5", report: "", exit: 125 });
 	await assert.rejects(check(silent.bin), /failed the Herdr self-check: no report \(exit 125\)/);
+	const lied = selfCheckDocker({ label: "0.9.5", report: `${JSON.stringify(passing())}\n`, exit: 1 });
+	await assert.rejects(check(lied.bin), /failed the Herdr self-check: its container exited 1 after reporting ok/);
 	const stale = selfCheckDocker({ label: "0.9.5", report: `${JSON.stringify(passing({ expDispatchSha: "0".repeat(64) }))}\n` });
 	await assert.rejects(check(stale.bin), /exp-dispatch\.ts differs.*image build/);
 });
@@ -155,6 +170,9 @@ test("network: a child pane with a network interface, open egress or without the
 	assert.match(selfCheckRefusal(passing({ child: { ...child, env: { ...child.env, PI_OFFLINE: null } } }), want) ?? "", /child pane.*PI_OFFLINE/);
 	assert.match(selfCheckRefusal(passing({ child: { ...child, uid: 0 } }), want) ?? "", /child pane ran as uid 0, not 501/);
 	assert.match(selfCheckRefusal(passing({ child: undefined }), want) ?? "", /no child pane/);
+	assert.match(selfCheckRefusal(passing({ child: { ...child, env: { ...child.env, HOME: "/root" } } }), want) ?? "", /child pane.*HOME/);
+	assert.match(selfCheckRefusal(passing({ child: { ...child, interfaces: [] } }), want) ?? "", /not exactly \[lo\]/, "an empty list proves nothing");
+	assert.match(selfCheckRefusal(passing({ child: { ...child, interfaces: undefined as unknown as string[] } }), want) ?? "", /not exactly \[lo\]/);
 	assert.match(selfCheckRefusal(passing({ herdr: "herdr 0.9.4" }), want) ?? "", /herdr 0\.9\.4.*label says herdr 0\.9\.5/);
 });
 
@@ -351,7 +369,7 @@ const skip = !image || !imageId(image) ? `needs Docker and the runner image ${im
 
 test("real Docker: the runner image's Herdr starts headless and its child pane has loopback only", { skip }, async () => {
 	const uid = process.getuid?.() ?? 1000;
-	const r = await dispatchSelfCheck({ image, user: `${uid}:${process.getgid?.() ?? 1000}`, runId: "selfcheck-test", checkDaemon: async () => undefined });
+	const r = await dispatchSelfCheck({ image, user: `${uid}:${process.getgid?.() ?? 1000}`, runId: "selfcheck-test", dispatch: { maxConcurrent: 3, maxLaunches: 8 }, checkDaemon: async () => undefined });
 	assert.match(r.herdr, /^herdr \d/);
 	assert.deepEqual(r.child.interfaces, ["lo"]);
 	assert.match(r.child.egress, /^blocked/);
@@ -383,5 +401,112 @@ test("real Docker: the sandbox resolves the runner tag once and uses its image I
 		assert.ok(calls.some((c) => c.startsWith("image inspect") && c.includes(HERDR_LABEL) && c.endsWith(id)), "the Herdr label is read from the ID");
 	} finally {
 		await sandbox.close();
+	}
+});
+
+// A full dispatch trial in the real runner image: the main over RPC, a child in a pane of the container's Herdr,
+// pi-herdr-agents from the suite's vendor/, a fake model behind the real model proxy, and the evidence exported.
+const herdrAgents = process.env.PI_EVALS_HERDR_AGENTS ?? join(homedir(), ".pi", "agent", "git", "github.com", "wayne930242", "pi-herdr-agents");
+const fullSkip = skip || (!existsSync(join(herdrAgents, "node_modules", "@nubl", "maestro")) ? `needs a pi-herdr-agents checkout with node_modules (PI_EVALS_HERDR_AGENTS, default ${herdrAgents})` : false);
+
+/** A Codex responses backend: the main launches one child and finishes on its result; the child writes a file. */
+async function fakeCodex() {
+	const requests: { who: string; step: string }[] = [];
+	let n = 0;
+	const sse = (events: Record<string, unknown>[]) => events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
+	const done = (id: string, item: Record<string, unknown>) => [
+		{ type: "response.created", response: { id } },
+		{ type: "response.output_item.added", output_index: 0, item: { ...item, ...(item.type === "message" ? { content: [] } : { arguments: "" }) } },
+		{ type: "response.output_item.done", output_index: 0, item },
+		{ type: "response.completed", response: { id, status: "completed", usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110 } } },
+	];
+	const text = (id: string, t: string) => done(id, { type: "message", id: `m${id}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: t }] });
+	const call = (id: string, name: string, args: unknown) => done(id, { type: "function_call", id: `fc${id}`, call_id: `call${id}`, name, arguments: JSON.stringify(args), status: "completed" });
+	let upgrades = 0;
+	const server = createServer((req, res) => {
+		// This backend has no WebSocket: pi falls back to SSE, which the proxy counts per request.
+		if (req.headers.upgrade) {
+			upgrades++;
+			res.writeHead(426, { "content-type": "application/json" });
+			res.end('{"error":{"message":"no websocket here"}}');
+			return;
+		}
+		const chunks: Buffer[] = [];
+		req.on("data", (d: Buffer) => chunks.push(d));
+		req.on("end", () => {
+			let raw = Buffer.concat(chunks);
+			if (req.headers["content-encoding"] === "zstd") raw = zstdDecompressSync(raw);
+			const body = JSON.parse(raw.toString("utf8")) as { input?: { role?: string; type?: string; content?: unknown }[] };
+			const input = body.input ?? [];
+			const firstUser = JSON.stringify(input.find((i) => i.role === "user")?.content ?? "");
+			const all = JSON.stringify(input);
+			const outputs = input.filter((i) => i.type === "function_call_output").length;
+			const id = String(++n);
+			let events: Record<string, unknown>[];
+			let who: string;
+			let step: string;
+			if (firstUser.includes("CHILD-TASK")) {
+				who = "child";
+				step = outputs ? "finish" : "write";
+				events = outputs ? text(id, "CHILD-DONE") : call(id, "write", { path: "child.txt", content: "from the child\n" });
+			} else {
+				who = "main";
+				step = all.includes("CHILD-DONE") ? "finish" : outputs ? "wait" : "launch";
+				events = step === "finish" ? text(id, "All done.") : step === "wait" ? text(id, "Waiting for kid.") : call(id, "subagent", { name: "kid", task: "CHILD-TASK: write child.txt in the work dir, then reply CHILD-DONE." });
+			}
+			requests.push({ who, step });
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.end(sse(events));
+		});
+	});
+	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+	return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, requests, upgrades: () => upgrades, close: () => server.close() };
+}
+
+test("real Docker: a full dispatch trial runs main and child in the container, and its evidence is exported and graded", { skip: fullSkip, timeout: 300_000 }, async () => {
+	const root = mkdtempSync(join(tempRoot, "full-"));
+	symlinkSync(herdrAgents, join(root, "vendor"));
+	writeFileSync(join(root, "suite.json"), JSON.stringify({ model: "openai-codex/gpt-6-astra", thinking: "low", dispatch: { herdrAgents: "vendor", maxConcurrent: 1, maxLaunches: 2 } }));
+	mkdirSync(join(root, "arms"));
+	writeFileSync(join(root, "arms", "bare.json"), "{}");
+	const t = join(root, "tasks", "t1");
+	mkdirSync(join(t, "check"), { recursive: true });
+	mkdirSync(join(t, "fixture"));
+	writeFileSync(join(t, "fixture", "a.txt"), "a\n");
+	writeFileSync(join(t, "prompt.md"), "Launch one child to write child.txt, wait for it, then finish.\n");
+	writeFileSync(join(t, "check", "grade.sh"), '#!/bin/bash\ngrep -q "from the child" "$EXP_PATCH"\n');
+	const platform = arch() === "arm64" ? "linux/arm64" : "linux/amd64";
+	writeFileSync(join(t, "task.json"), JSON.stringify({ id: "t1", kind: "anchor", fixture: { dir: "fixture" }, reference: { patch: "r" }, timeout_min: 4, exec: { image, workdir: "/tmp", platform, check: "grade.sh" } }));
+	const s = loadSuite(root);
+	const fixture = buildFixture(s, s.tasks[0]!, mkdtempSync(join(tempRoot, "ffx-")));
+	const model = await fakeCodex();
+	const auth = join(root, "auth.json");
+	writeFileSync(auth, dummyAuthJson(dummyAccessToken()));
+	const runDir = mkdtempSync(join(tempRoot, "frun-"));
+	const sandbox = await openSandbox({ suiteDir: root, arms: ["bare"], k: 1, runnerImage: image, authFile: auth, proxyUpstream: model.url }, s, "full-dispatch", runDir);
+	try {
+		const r = await runTrial({ tmpRoot: tempRoot, suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir, fixture, sandbox: sandbox.trial });
+		const trialDir = join(runDir, "trials", "t1", "bare", "1");
+		const tail = (f: string) => (existsSync(join(trialDir, f)) ? readFileSync(join(trialDir, f), "utf8").slice(-1500) : "");
+		assert.equal(r.invalid, undefined, `${r.invalid}\n${tail("stderr.txt")}\n${JSON.stringify(model.requests)}`);
+		assert.equal(r.outcome, true, tail("check.log"));
+		assert.deepEqual(model.requests.filter((q) => q.who === "child").map((q) => q.step), ["write", "finish"]);
+		assert.deepEqual([model.requests[0], model.requests.at(-1)], [{ who: "main", step: "launch" }, { who: "main", step: "finish" }]);
+		assert.equal(r.children?.length, 1);
+		assert.equal(r.children?.[0]?.name, "kid");
+		assert.ok(r.children?.[0]?.armStamp, "the child loaded the image's exp-dispatch");
+		assert.equal(r.dispatch?.launches, 1);
+		assert.equal(r.dispatch?.results, 1);
+		assert.deepEqual(r.dispatch?.childSessions, { reported: 1, onDisk: 1, missing: [], ambiguous: [] });
+		assert.equal(r.dispatch?.workspaceClosed, true);
+		assert.equal(r.dispatch?.aliveAfter, 0);
+		assert.equal(typeof r.dispatch?.leftover, "number");
+		assert.match(readFileSync(join(trialDir, "agent", "herdr-server.log"), "utf8"), /herdr server running/);
+		const outcome = JSON.parse(readFileSync(join(trialDir, "outcome.json"), "utf8"));
+		assert.equal(outcome.sandbox.modelRequests, model.requests.length, "every request, main and child, went through the proxy");
+		assert.match(readFileSync(join(trialDir, "diff.patch"), "utf8"), /child\.txt/);
+	} finally {
+		await sandbox.close();
+		model.close();
 	}
 });

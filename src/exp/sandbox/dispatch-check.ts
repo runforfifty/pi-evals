@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Suite } from "../task.ts";
-import { type CheckDaemon, confirmGone, createChecked, dockerAsync, IN, MODEL_PORT, ownerId, runnerContext, runnerImageTag } from "./container.ts";
+import { type CheckDaemon, confirmGone, createChecked, dispatchMemory, dockerAsync, IN, isolationArgs, MODEL_PORT, ownerId, runnerContext, runnerImageTag, trialEnv } from "./container.ts";
 
 /** Image labels the runner Dockerfile sets. */
 export const HERDR_LABEL = "pi-evals.herdr-version";
@@ -53,7 +53,7 @@ export const expDispatchSource = () => join(runnerContext(), "..", "..", "dispat
 export const expDispatchSha = () => createHash("sha256").update(readFileSync(expDispatchSource())).digest("hex");
 
 /** The env a child pane must inherit from the trial container. */
-const CHILD_ENV: Record<string, string> = { PI_OFFLINE: "1", PI_CODING_AGENT_DIR: IN.agent, EXP_MODEL_PORT: String(MODEL_PORT) };
+const CHILD_ENV: Record<string, string> = { PI_OFFLINE: "1", PI_CODING_AGENT_DIR: IN.agent, EXP_MODEL_PORT: String(MODEL_PORT), HOME: IN.home };
 
 /** Why a self-check report does not show a working, network-less Herdr with a child pane; undefined when it does. */
 export function selfCheckRefusal(r: SelfCheckReport | undefined, want: { herdr: string; uid: number; expDispatchSha: string }): string | undefined {
@@ -65,28 +65,25 @@ export function selfCheckRefusal(r: SelfCheckReport | undefined, want: { herdr: 
 	if (c.uid !== want.uid) return `the child pane ran as uid ${c.uid}, not ${want.uid}`;
 	const wrong = Object.entries(CHILD_ENV).filter(([k, v]) => c.env?.[k] !== v).map(([k]) => k);
 	if (wrong.length) return `the child pane does not have the trial env (${wrong.join(", ")})`;
-	const nets = (c.interfaces ?? []).filter((i) => i !== "lo");
-	if (nets.length) return `the child pane has network interfaces besides loopback (${nets.join(", ")}): the network policy would not hold for children`;
+	const ifs = Array.isArray(c.interfaces) ? c.interfaces : [];
+	if (ifs.length !== 1 || ifs[0] !== "lo") return `the child pane's network interfaces are [${ifs.join(", ")}], not exactly [lo]: the network policy would not hold for children`;
 	if (!/^blocked/.test(c.egress ?? "")) return `the child pane reached the network (${c.egress})`;
 	if (r.expDispatchSha !== want.expDispatchSha) return "the image's exp-dispatch.ts differs from this pi-evals': rebuild it with `pi-evals exp image build`";
 	return undefined;
 }
 
-/** The self-check container: the trial container's flags and env, no host mount. */
-export function selfCheckDockerArgs(o: { name: string; image: string; user: string; runId: string }): string[] {
-	const [uid, gid] = o.user.split(":");
-	const env = { HOME: IN.home, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: IN.agent, EXP_MODEL_SOCK: `${IN.sockets}/model.sock`, EXP_MODEL_PORT: String(MODEL_PORT), EXP_EXEC_SOCK: `${IN.sockets}/exec.sock` };
+/**
+ * The self-check container: the trial container's isolation flags, env and entry chain (model forwarder, then the
+ * dispatch entry), assembled by the same code; it has no host mount and works in /tmp.
+ */
+export function selfCheckDockerArgs(o: { name: string; image: string; user: string; runId: string; dispatch: { maxConcurrent: number; maxLaunches: number } }): string[] {
 	return [
 		"run", "--rm", "--init", "--name", o.name,
 		"--label", "pi-evals-trial=1", "--label", `pi-evals-run=${o.runId}`, "--label", `pi-evals-owner=${ownerId()}`,
-		"--network", "none", "--log-driver", "none", "--user", o.user,
-		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-		"--pids-limit", "256", "--memory", "1g", "--read-only",
-		"--tmpfs", "/tmp:rw,exec,size=256m",
-		"--tmpfs", `${IN.home}:rw,exec,size=64m,uid=${uid},gid=${gid},mode=0700`,
+		...isolationArgs({ user: o.user, memory: dispatchMemory(o.dispatch.maxConcurrent) }),
 		"-w", "/tmp",
-		...Object.entries(env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
-		o.image, "node", IN.dispatch, "--self-check",
+		...Object.entries(trialEnv({ dispatch: o.dispatch })).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
+		o.image, "node", IN.entry, "node", IN.dispatch, "--self-check",
 	];
 }
 
@@ -153,14 +150,14 @@ const label = async (docker: string, image: string, key: string, env?: NodeJS.Pr
  * Run the self-check; resolves with the in-container Herdr version and the child pane's probe, or throws with the
  * reason. For `0:0` the container is created, the daemon checked again, and only then started.
  */
-export async function dispatchSelfCheck(o: { docker?: string; image: string; display?: string; user: string; env?: NodeJS.ProcessEnv; runId: string; checkDaemon: CheckDaemon; timeoutMs?: number; confirmMs?: number }): Promise<{ herdr: string; child: ChildProbe }> {
+export async function dispatchSelfCheck(o: { docker?: string; image: string; display?: string; user: string; dispatch: { maxConcurrent: number; maxLaunches: number }; env?: NodeJS.ProcessEnv; runId: string; checkDaemon: CheckDaemon; timeoutMs?: number; confirmMs?: number }): Promise<{ herdr: string; child: ChildProbe }> {
 	const docker = o.docker ?? "docker";
 	const shown = o.display && o.display !== o.image ? `${o.display} (${o.image})` : o.image;
 	const failed = (why: string) => new Error(`the runner image ${shown} failed the Herdr self-check${why.startsWith("(") ? " " : ": "}${why}`);
 	const version = await label(docker, o.image, HERDR_LABEL, o.env);
 	if (!version) throw new Error(`the runner image ${shown} has no Herdr (no ${HERDR_LABEL} label): build a current one with \`pi-evals exp image build\``);
 	const name = `pi-evals-selfcheck-${o.runId.replace(/[^A-Za-z0-9_.-]/g, "_").slice(-40)}-${Math.random().toString(36).slice(2, 8)}`;
-	let args = selfCheckDockerArgs({ name, image: o.image, user: o.user, runId: o.runId });
+	let args = selfCheckDockerArgs({ name, image: o.image, user: o.user, runId: o.runId, dispatch: o.dispatch });
 	const opts = { env: o.env, timeoutMs: o.timeoutMs ?? 120_000 };
 	let ref = name;
 	const verify = o.user === "0:0" ? o.checkDaemon : undefined;
@@ -184,6 +181,7 @@ export async function dispatchSelfCheck(o: { docker?: string; image: string; dis
 		report = last ? (JSON.parse(last) as SelfCheckReport) : undefined;
 	} catch {}
 	if (!report) throw failed(`no report (exit ${r.status}${r.timedOut ? ", timed out" : ""})${r.stderr.trim() ? `: ${r.stderr.trim().slice(-400)}` : ""}`);
+	if (report.ok && r.status !== 0) throw failed(`its container exited ${r.status} after reporting ok`);
 	const why = selfCheckRefusal(report, { herdr: `herdr ${version}`, uid: Number(o.user.split(":")[0]), expDispatchSha: expDispatchSha() });
 	if (why) throw failed(why);
 	return { herdr: report.herdr as string, child: report.child as ChildProbe };

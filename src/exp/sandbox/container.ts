@@ -117,8 +117,27 @@ export function containerPath(host: string, c: Pick<TrialContainer, "workDir" | 
 	return hit;
 }
 
+/**
+ * What isolates a trial container: no network, no Docker log of its output (it reaches pi-evals over attach), the
+ * verified uid:gid, no capabilities, bounded processes and memory, a read-only root with tmpfs /tmp and HOME. The
+ * dispatch self-check runs under the same flags.
+ */
+export function isolationArgs(o: { user: string; memory: string }): string[] {
+	const [uid, gid] = o.user.split(":");
+	return [
+		"--network", "none",
+		"--log-driver", "none",
+		"--user", o.user,
+		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+		"--pids-limit", "4096", "--memory", o.memory,
+		"--read-only",
+		"--tmpfs", "/tmp:rw,exec,size=2g",
+		"--tmpfs", `${IN.home}:rw,exec,size=512m,uid=${uid},gid=${gid},mode=0700`,
+	];
+}
+
 /** The env of the trial container: written here, nothing taken from the host. */
-export function trialEnv(c: TrialContainer): Record<string, string> {
+export function trialEnv(c: Pick<TrialContainer, "homeIsWork" | "dispatch" | "piBin">): Record<string, string> {
 	return {
 		HOME: c.homeIsWork ? IN.work : IN.home,
 		PI_OFFLINE: "1",
@@ -132,20 +151,11 @@ export function trialEnv(c: TrialContainer): Record<string, string> {
 
 /** `docker run` for one pi invocation in the trial container; `env` holds the values passed by name. */
 export function trialDockerArgs(c: TrialContainer, piArgv: string[]): { args: string[]; env: Record<string, string> } {
-	const [uid, gid] = c.user.split(":");
 	const args = [
 		"run", "--rm", "--init", ...(c.dispatch ? ["-i"] : []), "--name", c.name,
 		"--label", "pi-evals-trial=1", "--label", `pi-evals-run=${c.runId}`, "--label", `pi-evals-owner=${ownerId()}`,
 		...(c.cidfile ? ["--cidfile", c.cidfile] : []),
-		"--network", "none",
-		// pi's output reaches pi-evals over attach; Docker keeps no copy of it.
-		"--log-driver", "none",
-		"--user", c.user,
-		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-		"--pids-limit", "4096", "--memory", c.memory ?? (c.dispatch ? dispatchMemory(c.dispatch.maxConcurrent) : "6g"),
-		"--read-only",
-		"--tmpfs", "/tmp:rw,exec,size=2g",
-		"--tmpfs", `${IN.home}:rw,exec,size=512m,uid=${uid},gid=${gid},mode=0700`,
+		...isolationArgs({ user: c.user, memory: c.memory ?? (c.dispatch ? dispatchMemory(c.dispatch.maxConcurrent) : "6g") }),
 		"-v", `${c.workDir}:${IN.work}`,
 		"-v", `${c.agentDir}:${IN.agent}`,
 		"-v", `${c.sessionDir}:${IN.session}`,

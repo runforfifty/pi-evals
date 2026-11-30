@@ -141,7 +141,7 @@ export async function openSandbox(options: RunOptions, suite: Suite, id: string,
 	let dispatch: NonNullable<Extract<RunMeta["isolation"], { mode: "container" }>["dispatch"]> | undefined;
 	if (suite.dispatch) {
 		try {
-			const ok = await dispatchSelfCheck({ docker, image: ref, display: image, user, env, runId: id, checkDaemon });
+			const ok = await dispatchSelfCheck({ docker, image: ref, display: image, user, env, runId: id, dispatch: suite.dispatch, checkDaemon });
 			dispatch = { herdr: ok.herdr, selfCheck: "passed", child: { interfaces: ok.child.interfaces, egress: ok.child.egress } };
 			options.onProgress?.({ dispatchSelfCheck: dispatch });
 		} catch (error) {
