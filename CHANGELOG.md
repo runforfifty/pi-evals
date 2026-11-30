@@ -6,6 +6,8 @@
 - A dispatch trial's container gets `3 × (1 + maxConcurrent)` GiB, and its model token `400 × (1 + maxLaunches)` requests. `run.json` records `isolation.dispatch` (isolation rev 8), and the dispatch record's `leftover` counts processes left in the container.
 - A dispatch trial is invalid when a child session on disk belongs to no launch the main reported (`dispatch_anomaly`), or a reported child's session is missing or ambiguous (`child_evidence`); `grade.json` records `dispatch.childSessions`. `maxConcurrent`, `maxLaunches` and depth limit the dispatch tool, in both modes; the container's process and memory limits and the per-request model cap are the hard backstops.
 - The model proxy counts each WebSocket message as a request (it counted the connection), and never negotiates WebSocket compression.
+- A dispatch trial's `leftover` and `aliveAfter` are `null` when not measured, never 0. `dispatch.teardown` says whether the entry cleaned up (`entry`) or the container was force-removed (`forced`, e.g. a timeout, still graded); a main that ended on its own without a teardown report makes the trial invalid (`dispatch_unmeasured`).
+- Runs pin the runner image by its ID after resolving the tag once.
 - `exp check` on a dispatch suite checks Herdr in the runner image (the `pi-evals.herdr-version` label, `--runner-image`), not on the host; a host `herdr` is required only with `exp check --unsafe-host`.
 
 ## 0.12.1

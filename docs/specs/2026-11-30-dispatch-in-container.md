@@ -171,11 +171,20 @@ reads the last such line from the capped `stderr.txt` into the trial's `dispatch
 in principle, but nothing in the container is still running when it is written. It is a measurement, not a security
 boundary.
 
-**Teardown.** The container is the boundary. Removing it (`--rm`, then `confirmGone` by id, or `docker rm -f` at
-the deadline, at the run's stop or at the disk cap) ends every process of the trial, children included. So
-`aliveAfter` is 0 exactly when Docker confirmed the runner gone. A runner Docker did not confirm gone already makes
-the trial invalid, ungraded, with its mounts left for later cleanup. The host-side process sweep (`sweepProcesses`)
-and `closeWorkspace` are not used in sandboxed runs, and nothing runs on the host per child.
+**Teardown.** The container is the boundary, and there are two paths:
+
+- *Normal end:* the main exits, the dispatch entry runs the cleanup above and writes its report
+  (`dispatch.teardown: "entry"`), the container exits, and `--rm` plus `confirmGone` by id remove it. A main that ended
+  on its own with no report, or a report without a count, makes the trial invalid (`dispatch_unmeasured`): `leftover`
+  is `null`, never 0.
+- *Forced:* at the deadline, the run's stop or a disk cap, `docker rm -f` removes the container by id and the entry's
+  cleanup never runs (`dispatch.teardown: "forced"`, `leftover: null`). A timeout is still graded as a timeout; a run
+  stop or disk cap already makes the trial invalid.
+
+Either way, removing the container ends every process of the trial, children included, so `aliveAfter` is 0 exactly
+when Docker confirmed the runner gone, and `null` otherwise. A runner Docker did not confirm gone makes the trial
+invalid, ungraded, with its mounts left for later cleanup. The host-side process sweep (`sweepProcesses`) and
+`closeWorkspace` are not used in sandboxed runs, and nothing runs on the host per child.
 
 ### 7. What changes in the measurement versus host dispatch on macOS
 
@@ -187,8 +196,8 @@ and `closeWorkspace` are not used in sandboxed runs, and nothing runs on the hos
 | model requests | no cap | 400 × (1 + `maxLaunches`) per trial, children included |
 | tools | the host's | the image's, plus `run-in-image` for the task image (children get the exec token too) |
 | `wallMs` | includes workspace creation | also includes container start and Herdr start (under 1 s in the prototype) |
-| `dispatch.leftover` | host processes carrying the agent dir or cwd | processes left in the container after the main ended |
-| `dispatch.aliveAfter` | host sweep result | 0 when Docker confirmed the container gone |
+| `dispatch.leftover` | host processes carrying the agent dir or cwd | processes left in the container after the main ended; `null` after a forced removal |
+| `dispatch.aliveAfter` | host sweep result | 0 when Docker confirmed the container gone, else `null` |
 | `sandbox.modelRequests` | absent | main plus children |
 
 Grading, the process labels, child efficiency and `arm_mismatch` do not change. Results from the two modes are not
