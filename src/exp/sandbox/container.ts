@@ -5,12 +5,14 @@
  * sockets in a named volume, since a Docker VM cannot connect to a host unix socket.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Bumped when the runner image's files or Dockerfile change. */
-export const RUNNER_REV = 1;
+export const RUNNER_REV = 2;
 export const runnerImageTag = (piVersion: string) => `pi-evals-runner:${piVersion}-r${RUNNER_REV}`;
 
 /** Paths inside the trial container. */
@@ -23,7 +25,13 @@ export const IN = {
 	home: "/home/trial",
 	pi: "/opt/pi-evals/bin/pi",
 	entry: "/opt/pi-evals/entry.mjs",
+	/** The dispatch entry: a headless Herdr in the container, then pi in its workspace. */
+	dispatch: "/opt/pi-evals/dispatch.mjs",
+	/** The experiment extension of a dispatch trial, read-only in the image. */
+	expDispatch: "/opt/pi-evals/exp-dispatch.ts",
 } as const;
+/** The runner image's PATH (node's base image); a mounted --pi goes in front of it so children find it too. */
+const IMAGE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /** The loopback port the container's entry forwards to the model socket. */
 export const MODEL_PORT = 18080;
 
@@ -39,13 +47,25 @@ export function imageId(tag: string, docker = "docker", env?: NodeJS.ProcessEnv)
 	return r.status === 0 ? r.stdout.trim() : undefined;
 }
 
-/** `docker build` the runner image for a pi version; returns its tag. */
+/**
+ * `docker build` the runner image for a pi version; returns its tag. The build context is the runner dir plus
+ * exp-dispatch.ts, labelled with its hash so a run can tell an image built from another pi-evals.
+ */
 export function buildRunnerImage(options: { piVersion: string; tag?: string; docker?: string; nodeImage?: string }): string {
 	const tag = options.tag ?? runnerImageTag(options.piVersion);
-	const args = ["build", "-t", tag, "--build-arg", `PI_VERSION=${options.piVersion}`, "--build-arg", `RUNNER_REV=${RUNNER_REV}`];
+	const ext = join(runnerContext(), "..", "..", "dispatch-ext", "exp-dispatch.ts");
+	const sha = createHash("sha256").update(readFileSync(ext)).digest("hex");
+	const args = ["build", "-t", tag, "--build-arg", `PI_VERSION=${options.piVersion}`, "--build-arg", `RUNNER_REV=${RUNNER_REV}`, "--build-arg", `EXP_DISPATCH_SHA256=${sha}`];
 	if (options.nodeImage) args.push("--build-arg", `NODE_IMAGE=${options.nodeImage}`);
-	const r = spawnSync(options.docker ?? "docker", [...args, runnerContext()], { stdio: ["ignore", "inherit", "inherit"] });
-	if (r.status !== 0) throw new Error(`docker build ${tag} failed (exit ${r.status})`);
+	const context = mkdtempSync(join(tmpdir(), "pi-evals-runner-"));
+	try {
+		cpSync(runnerContext(), context, { recursive: true });
+		copyFileSync(ext, join(context, "exp-dispatch.ts"));
+		const r = spawnSync(options.docker ?? "docker", [...args, context], { stdio: ["ignore", "inherit", "inherit"] });
+		if (r.status !== 0) throw new Error(`docker build ${tag} failed (exit ${r.status})`);
+	} finally {
+		rmSync(context, { recursive: true, force: true });
+	}
 	return tag;
 }
 
@@ -72,7 +92,12 @@ export interface TrialContainer {
 	/** A host path (not yet existing) Docker writes the container id to, so it is stopped by id. */
 	cidfile?: string;
 	memory?: string;
+	/** A dispatch trial: the main runs under the dispatch entry with stdin open, its children in the container's Herdr. */
+	dispatch?: { maxConcurrent: number; maxLaunches: number };
 }
+
+/** A dispatch trial's memory: 3 GiB for each pi that can run at once (the main and its children). */
+export const dispatchMemory = (maxConcurrent: number) => `${3 * (1 + maxConcurrent)}g`;
 
 /** The suite paths a trial may load, and where they appear in the container. */
 export const suiteMounts = (suiteDir: string) => ["vendor", "arms"].filter((d) => existsSync(join(suiteDir, d)));
@@ -101,6 +126,7 @@ export function trialEnv(c: TrialContainer): Record<string, string> {
 		EXP_MODEL_SOCK: `${IN.sockets}/model.sock`,
 		EXP_MODEL_PORT: String(MODEL_PORT),
 		EXP_EXEC_SOCK: `${IN.sockets}/exec.sock`,
+		...(c.dispatch ? { EXP_DISPATCH_MAX_CONCURRENT: String(c.dispatch.maxConcurrent), EXP_DISPATCH_MAX_LAUNCHES: String(c.dispatch.maxLaunches), ...(c.piBin ? { PATH: `${IN.pi.slice(0, IN.pi.lastIndexOf("/"))}:${IMAGE_PATH}` } : {}) } : {}),
 	};
 }
 
@@ -108,7 +134,7 @@ export function trialEnv(c: TrialContainer): Record<string, string> {
 export function trialDockerArgs(c: TrialContainer, piArgv: string[]): { args: string[]; env: Record<string, string> } {
 	const [uid, gid] = c.user.split(":");
 	const args = [
-		"run", "--rm", "--init", "--name", c.name,
+		"run", "--rm", "--init", ...(c.dispatch ? ["-i"] : []), "--name", c.name,
 		"--label", "pi-evals-trial=1", "--label", `pi-evals-run=${c.runId}`, "--label", `pi-evals-owner=${ownerId()}`,
 		...(c.cidfile ? ["--cidfile", c.cidfile] : []),
 		"--network", "none",
@@ -116,7 +142,7 @@ export function trialDockerArgs(c: TrialContainer, piArgv: string[]): { args: st
 		"--log-driver", "none",
 		"--user", c.user,
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-		"--pids-limit", "4096", "--memory", c.memory ?? "6g",
+		"--pids-limit", "4096", "--memory", c.memory ?? (c.dispatch ? dispatchMemory(c.dispatch.maxConcurrent) : "6g"),
 		"--read-only",
 		"--tmpfs", "/tmp:rw,exec,size=2g",
 		"--tmpfs", `${IN.home}:rw,exec,size=512m,uid=${uid},gid=${gid},mode=0700`,
@@ -135,7 +161,7 @@ export function trialDockerArgs(c: TrialContainer, piArgv: string[]): { args: st
 		args.push("-e", "EXP_EXEC_TOKEN");
 		env.EXP_EXEC_TOKEN = c.execToken;
 	}
-	args.push(c.image, "node", IN.entry, c.piBin ? IN.pi : "pi", ...piArgv);
+	args.push(c.image, "node", IN.entry, ...(c.dispatch ? ["node", IN.dispatch] : []), c.piBin ? IN.pi : "pi", ...piArgv);
 	return { args, env };
 }
 

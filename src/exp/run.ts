@@ -16,13 +16,14 @@ import { hostFreeBytes, watchDockerStorage } from "./sandbox/disk-watch.ts";
 import { detectStorageOpt, imageId, type Relay, runnerImageTag, startRelay, sweepStale } from "./sandbox/container.ts";
 import { type ExecBroker, startExecBroker } from "./sandbox/exec-broker.ts";
 import { pinDockerEnv, type UserNamespace, type DaemonIdentity } from "./sandbox/daemon.ts";
+import { dispatchSelfCheck } from "./sandbox/dispatch-check.ts";
 import { detectSandboxIdentity } from "./sandbox/identity.ts";
 import { defaultTransport, type Transport } from "./sandbox/listen.ts";
 import { type ModelProxy, piCredentials, type RealCredential, startModelProxy } from "./sandbox/model-proxy.ts";
 import { cleanEnv, gradeTrial, labEnv, runTrial, type TrialRecord, type TrialSandbox, trialDirOf } from "./trial.ts";
 
 /** Bumped when what a sandboxed trial can reach changes; recorded in run.json. */
-export const ISOLATION_REV = 7;
+export const ISOLATION_REV = 8;
 /** Lines each of proxy.jsonl and exec.jsonl keeps. */
 const LOG_LINES = 20_000;
 
@@ -80,15 +81,18 @@ export interface RunMeta {
 	reruns?: { tasks: string[]; reason: string; at: string; suiteSha?: string; userns?: UserNamespace; daemon?: DaemonIdentity }[];
 	/** How trials were isolated: in a runner container (sandbox) or on the host as the user (unsafe-host). */
 	/** layer: how exec and grading containers' writable layers are bounded (a storage-opt size, or polled). */
-	isolation?: { mode: "container"; rev: number; image: string; imageId: string; transport: Transport; userns?: UserNamespace; daemon?: DaemonIdentity; layer?: "storage-opt" | "polled" } | { mode: "unsafe-host" };
+	/** dispatch: the in-container Herdr the startup self-check found, and what its child pane saw. */
+	isolation?: { mode: "container"; rev: number; image: string; imageId: string; transport: Transport; userns?: UserNamespace; daemon?: DaemonIdentity; layer?: "storage-opt" | "polled"; dispatch?: { herdr: string; selfCheck: "passed"; child: { interfaces: string[]; egress: string } } } | { mode: "unsafe-host" };
 }
 
 /** Why --unsafe-host is refused here, or undefined: it runs trials as the user on the host, so only on the Mac. */
 export const unsafeHostRefusal = (platform: NodeJS.Platform = process.platform) => (platform === "darwin" ? undefined : `--unsafe-host runs trials on the host as you and is allowed only on macOS (this is ${platform})`);
 
-/** Why a suite cannot run sandboxed, or undefined. */
+/**
+ * Why a suite cannot run sandboxed, or undefined. A dispatch suite is not refused here: its run opens only after the
+ * runner image passes the Herdr self-check (`dispatchSelfCheck`).
+ */
 export function sandboxRefusal(suite: Suite, tasks: Task[]): string | undefined {
-	if (suite.dispatch) return `${suite.dir} is a dispatch suite: until Herdr runs in the trial container it needs --unsafe-host (macOS only)`;
 	const local = tasks.filter((t) => t.kind !== "should_not" && !(t.exec?.image && t.exec.check)).map((t) => t.id);
 	if (local.length) return `tasks ${local.join(", ")} have no exec image and exec.check (a check graded in a container), so their check would run the agent's tree on the host: run them with --unsafe-host (macOS only)`;
 	const shots = tasks.filter((t) => t.screenshot).map((t) => t.id);
@@ -116,7 +120,7 @@ interface Sandbox {
 	close(): Promise<void>;
 }
 
-async function openSandbox(options: RunOptions, id: string, runDir: string): Promise<Sandbox> {
+async function openSandbox(options: RunOptions, suite: Suite, id: string, runDir: string): Promise<Sandbox> {
 	const docker = options.docker ?? "docker";
 	const dockerEnv = cleanEnv();
 	for (const key of ["DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"]) {
@@ -130,6 +134,17 @@ async function openSandbox(options: RunOptions, id: string, runDir: string): Pro
 	if (!imgId) throw new Error(`runner image ${image} is missing: build it with \`pi-evals exp image build${options.runnerImage ? ` --tag ${image}` : ""}\``);
 	const { userns, user, daemon, checkDaemon, signal } = await detectSandboxIdentity(docker, image, runDir, env);
 	const pi = safe(() => execFileSync(docker, ["image", "inspect", "-f", '{{index .Config.Labels "pi-evals.pi-version"}}', image], { encoding: "utf8", env, stdio: ["ignore", "pipe", "ignore"] }).trim());
+	// A dispatch suite runs only in an image whose Herdr starts headless and gives a child pane no network.
+	let dispatch: NonNullable<Extract<RunMeta["isolation"], { mode: "container" }>["dispatch"]> | undefined;
+	if (suite.dispatch) {
+		try {
+			const ok = await dispatchSelfCheck({ docker, image, user, env, runId: id, checkDaemon });
+			dispatch = { herdr: ok.herdr, selfCheck: "passed", child: { interfaces: ok.child.interfaces, egress: ok.child.egress } };
+			options.onProgress?.({ dispatchSelfCheck: dispatch });
+		} catch (error) {
+			throw new Error(`${suite.dir} is a dispatch suite, and ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
 	// What a crashed pi-evals left: each removal is checked, and anything Docker kept is reported.
 	const swept = sweepStale(docker, env);
 	if (swept.containers || swept.volumes || swept.leftovers.length) options.onProgress?.({ sweep: swept });
@@ -178,7 +193,7 @@ async function openSandbox(options: RunOptions, id: string, runDir: string): Pro
 		}
 		return {
 			trial: { runId: id, image, user, env, checkDaemon, proxy, broker, sockets, docker, budget: new DiskBudget(options.runDiskBytes ?? DEFAULT_RUN_BUDGET), storageSize, minFreeBytes: DEFAULT_MIN_FREE, stop },
-			isolation: { mode: "container", rev: ISOLATION_REV, image, imageId: imgId, transport, userns, daemon, layer: storageSize ? "storage-opt" : "polled" },
+			isolation: { mode: "container", rev: ISOLATION_REV, image, imageId: imgId, transport, userns, daemon, layer: storageSize ? "storage-opt" : "polled", ...(dispatch ? { dispatch } : {}) },
 			...(pi ? { pi } : {}),
 			close,
 		};
@@ -234,7 +249,7 @@ export async function runExperiment(options: RunOptions): Promise<{ runDir: stri
 	const runDir = join(experimentsDir(), id);
 	mkdirSync(runDir, { recursive: true });
 	const parallel = Math.max(1, options.parallel ?? 3);
-	const sandbox = options.unsafeHost ? undefined : await openSandbox(options, id, runDir);
+	const sandbox = options.unsafeHost ? undefined : await openSandbox(options, suite, id, runDir);
 	try {
 		return await runWith(options, suite, tasks, id, runDir, parallel, sandbox);
 	} finally {
@@ -255,7 +270,8 @@ async function runWith(options: RunOptions, suite: Suite, tasks: Task[], id: str
 		model: suite.model,
 		thinking: suite.thinking,
 		...(suite.followUp ? { followUp: suite.followUp } : {}),
-		...(suite.dispatch ? { dispatch: { ...suite.dispatch, herdr: safe(() => execFileSync(options.herdrBin ?? "herdr", ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()) } } : {}),
+		// A sandboxed run's Herdr is the image's, as its self-check found it; the host's herdr is not run.
+		...(suite.dispatch ? { dispatch: { ...suite.dispatch, herdr: sandbox ? (sandbox.isolation.mode === "container" ? sandbox.isolation.dispatch?.herdr : undefined) : safe(() => execFileSync(options.herdrBin ?? "herdr", ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()) } } : {}),
 		// A sandboxed run never executes --pi on the host: it is the container's pi.
 		pi: sandbox ? (options.piBin ? `${options.piBin} (mounted)` : sandbox.pi) : safe(() => execFileSync(options.piBin ?? "pi", ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()),
 		k: options.k,
@@ -294,7 +310,8 @@ async function runWith(options: RunOptions, suite: Suite, tasks: Task[], id: str
 	const authFile = options.authFile ?? join(homedir(), ".pi", "agent", "auth.json");
 	// One Herdr server per run for a dispatch suite; each trial gets a workspace in it.
 	let herdr: HerdrLab | undefined;
-	if (suite.dispatch && queue.length) {
+	// A sandboxed trial starts its own Herdr inside its container.
+	if (suite.dispatch && queue.length && !sandbox) {
 		herdr = await startHerdrLab({ id, serverEnv: labEnv(options.piBin), bin: options.herdrBin });
 		progress({ herdr: { session: herdr.session, socket: herdr.socket, pid: herdr.pid } });
 	}

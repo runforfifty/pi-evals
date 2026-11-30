@@ -339,7 +339,7 @@ test("git: a planted fsmonitor, hook, or .git symlink never runs or reaches the 
 	execFileSync("find", [join(work, ".git"), "-type", "l"], { encoding: "utf8" }).split("\n").filter(Boolean).forEach((l) => assert.fail(`symlink left: ${l}`));
 });
 
-test("run: a sandboxed run refuses dispatch suites and image-less tasks; --unsafe-host only on macOS", () => {
+test("run: a sandboxed run refuses image-less tasks; --unsafe-host only on macOS", () => {
 	const root = mkdtempSync(join(tempRoot, "s-"));
 	writeFileSync(join(root, "suite.json"), JSON.stringify({ model: "m/x", thinking: "low" }));
 	mkdirSync(join(root, "arms"));

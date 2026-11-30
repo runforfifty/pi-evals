@@ -1,0 +1,301 @@
+/**
+ * Dispatch suites in the trial container (docs/specs/2026-11-30-dispatch-in-container.md): the startup self-check that
+ * lifts the sandbox refusal, its failure when Herdr cannot start, and the network policy reaching children.
+ */
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { after, test } from "node:test";
+
+import { sandboxRefusal } from "../src/exp/run.ts";
+import { IN, imageId, MODEL_PORT, runnerImageTag, trialDockerArgs, type TrialContainer } from "../src/exp/sandbox/container.ts";
+import { DISPATCH_REPORT_PREFIX, dispatchReport, dispatchSelfCheck, expDispatchSha, HERDR_LABEL, type SelfCheckReport, selfCheckDockerArgs, selfCheckRefusal } from "../src/exp/sandbox/dispatch-check.ts";
+import { buildFixture } from "../src/exp/fixture.ts";
+import { loadSuite } from "../src/exp/task.ts";
+import { dispatchAgentFiles, dispatchArgs, runTrial, type TrialSandbox } from "../src/exp/trial.ts";
+import { fakeDocker } from "./fake-docker.ts";
+
+// Short: unix socket paths are limited to 104 bytes on macOS.
+const tempRoot = mkdtempSync("/tmp/pe-dct-");
+after(() => rmSync(tempRoot, { recursive: true, force: true }));
+
+const DISPATCH_MJS = join(import.meta.dirname, "..", "src", "exp", "sandbox", "runner", "dispatch.mjs");
+
+/** A dispatch suite whose tasks grade in containers, its host and extensions under vendor/. */
+function dispatchSuite() {
+	const root = mkdtempSync(join(tempRoot, "s-"));
+	const host = join(root, "vendor", "pi-herdr-agents");
+	mkdirSync(join(host, "pi-extension", "subagents"), { recursive: true });
+	writeFileSync(join(host, "pi-extension", "subagents", "index.ts"), "export default () => {};\n");
+	writeFileSync(join(root, "vendor", "ledger.ts"), "export default () => {};\n");
+	writeFileSync(join(root, "suite.json"), JSON.stringify({ model: "openai-codex/gpt-6.2-astra", thinking: "medium", extensions: ["vendor/ledger.ts"], dispatch: { herdrAgents: "vendor/pi-herdr-agents", maxConcurrent: 2, maxLaunches: 5 } }));
+	mkdirSync(join(root, "arms"));
+	writeFileSync(join(root, "arms", "bare.json"), JSON.stringify({ extensions: [], skills: [], appendSystemPrompt: [] }));
+	const t = join(root, "tasks", "t1");
+	mkdirSync(join(t, "check"), { recursive: true });
+	mkdirSync(join(t, "fixture"));
+	writeFileSync(join(t, "fixture", "a.txt"), "a\n");
+	writeFileSync(join(t, "check", "grade.sh"), "exit 0\n");
+	writeFileSync(join(t, "prompt.md"), "Launch one child.\n");
+	writeFileSync(join(t, "task.json"), JSON.stringify({ id: "t1", kind: "anchor", fixture: { dir: "fixture" }, reference: { patch: "r" }, timeout_min: 1, exec: { image: "img:1", check: "grade.sh" } }));
+	return loadSuite(root);
+}
+
+const passing = (over: Partial<SelfCheckReport> = {}): SelfCheckReport => ({
+	ok: true,
+	herdr: "herdr 0.9.5",
+	panes: 2,
+	child: { uid: 501, env: { PI_OFFLINE: "1", PI_CODING_AGENT_DIR: IN.agent, EXP_MODEL_PORT: String(MODEL_PORT), HOME: IN.home }, interfaces: ["lo"], egress: "blocked (ENETUNREACH)" },
+	expDispatchSha: expDispatchSha(),
+	...over,
+});
+
+/** A Docker CLI for the self-check: image labels from a file, `run`/`start` print the report and exit with its status. */
+function selfCheckDocker(o: { label?: string; report?: string; exit?: number }) {
+	const dir = mkdtempSync(join(tempRoot, "d-"));
+	const bin = join(dir, "docker");
+	writeFileSync(join(dir, "report"), o.report ?? "");
+	writeFileSync(
+		bin,
+		`#!/usr/bin/env node
+const fs = require("fs");
+const a = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(join(dir, "calls.jsonl"))}, JSON.stringify(a) + "\\n");
+if (a[0] === "image" && a[1] === "inspect") { process.stdout.write(${JSON.stringify(o.label ?? "")} + "\\n"); process.exit(${o.label === undefined ? 1 : 0}); }
+if (a[0] === "create") { process.stdout.write("g123\\n"); process.exit(0); }
+if (a[0] === "run" || a[0] === "start") { process.stdout.write(fs.readFileSync(${JSON.stringify(join(dir, "report"))}, "utf8")); process.exit(${o.exit ?? 0}); }
+if (a[0] === "inspect") { process.stderr.write("Error: No such object: x\\n"); process.exit(1); }
+process.exit(0);
+`,
+	);
+	chmodSync(bin, 0o755);
+	const calls = () => readFileSync(join(dir, "calls.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as string[]);
+	return { bin, calls };
+}
+
+const check = (docker: string, user = "501:20") => dispatchSelfCheck({ docker, image: "pi-evals-runner:x-r2", user, runId: "r1", checkDaemon: async () => undefined, confirmMs: 500 });
+
+// --- 1. past the guard ---------------------------------------------------------------------------------------------
+
+test("guard: a dispatch suite graded in containers is not refused outright, and a passing self-check opens it", async () => {
+	const s = dispatchSuite();
+	assert.equal(sandboxRefusal(s, s.tasks), undefined, "the sandbox no longer refuses dispatch suites up front");
+	const d = selfCheckDocker({ label: "0.9.5", report: `${JSON.stringify(passing())}\n` });
+	const r = await check(d.bin);
+	assert.equal(r.herdr, "herdr 0.9.5");
+	assert.deepEqual(r.child.interfaces, ["lo"]);
+	const run = d.calls().find((c) => c[0] === "run") ?? [];
+	assert.deepEqual(run, selfCheckDockerArgs({ name: run[run.indexOf("--name") + 1] as string, image: "pi-evals-runner:x-r2", user: "501:20", runId: "r1" }));
+	const at = (flag: string) => run[run.indexOf(flag) + 1];
+	assert.equal(at("--network"), "none");
+	assert.equal(at("--user"), "501:20");
+	assert.ok(run.includes("--read-only") && run.includes("--cap-drop") && run.includes("no-new-privileges"));
+	assert.ok(!run.includes("-v"), "the self-check mounts nothing from the host");
+	assert.deepEqual(run.slice(-3), ["node", IN.dispatch, "--self-check"]);
+	// 0:0 is created, checked and only then started, as the runner is.
+	const root = selfCheckDocker({ label: "0.9.5", report: `${JSON.stringify(passing({ child: { ...passing().child!, uid: 0 } }))}\n` });
+	await check(root.bin, "0:0");
+	const verbs = root.calls().map((c) => c[0]).filter((v) => v === "create" || v === "start" || v === "run");
+	assert.deepEqual(verbs, ["create", "start"]);
+});
+
+// --- 2. a clear failure when Herdr cannot start --------------------------------------------------------------------
+
+/** A herdr whose server dies at once: `--version` works, the socket never appears. */
+function deadHerdr() {
+	const dir = mkdtempSync(join(tempRoot, "h-"));
+	writeFileSync(join(dir, "herdr"), `#!/bin/sh\nif [ "$1" = --version ]; then echo "herdr 0.9.5"; exit 0; fi\necho "error: cannot bind the api socket: Permission denied" >&2\nexit 1\n`);
+	chmodSync(join(dir, "herdr"), 0o755);
+	writeFileSync(join(dir, "pi"), `#!/bin/sh\ntouch ${JSON.stringify(join(dir, "pi-ran"))}\n`);
+	chmodSync(join(dir, "pi"), 0o755);
+	return dir;
+}
+
+test("herdr down: dispatch.mjs names the server step and the server's own error, and never starts pi", () => {
+	const bin = deadHerdr();
+	const env = { PATH: `${bin}:${process.env.PATH}`, EXP_HERDR_ROOT: mkdtempSync(join(tempRoot, "r-")), EXP_HERDR_WAIT_MS: "1000", HOME: tempRoot };
+	const self = spawnSync(process.execPath, [DISPATCH_MJS, "--self-check"], { env, encoding: "utf8", timeout: 20_000 });
+	assert.equal(self.status, 1);
+	const report = JSON.parse(self.stdout.trim().split("\n").at(-1) as string) as SelfCheckReport;
+	assert.equal(report.ok, false);
+	assert.equal(report.step, "server");
+	assert.match(report.error ?? "", /herdr server did not answer/);
+	assert.match(report.log ?? "", /cannot bind the api socket/);
+	const trial = spawnSync(process.execPath, [DISPATCH_MJS, "pi", "--mode", "rpc"], { env: { ...env, EXP_HERDR_ROOT: mkdtempSync(join(tempRoot, "r-")) }, encoding: "utf8", timeout: 20_000 });
+	assert.equal(trial.status, 70);
+	assert.ok(!existsSync(join(bin, "pi-ran")), "pi never started without Herdr");
+	const r = dispatchReport(trial.stderr);
+	assert.equal(r?.ok, false);
+	assert.equal(r?.step, "server");
+	assert.ok(trial.stderr.trim().split("\n").at(-1)?.startsWith(DISPATCH_REPORT_PREFIX));
+});
+
+test("herdr down: the run is refused with the step and reason; an image without Herdr names the build command", async () => {
+	const failed = selfCheckDocker({ label: "0.9.5", report: `${JSON.stringify({ ok: false, step: "server", error: "herdr server did not answer on /tmp/pi-evals-herdr/x.sock within 15000 ms", log: "cannot bind" })}\n`, exit: 1 });
+	await assert.rejects(check(failed.bin), /failed the Herdr self-check \(server\): herdr server did not answer.*cannot bind/);
+	const old = selfCheckDocker({ label: "" });
+	await assert.rejects(check(old.bin), new RegExp(`has no Herdr \\(no ${HERDR_LABEL.replace(/\./g, "\\.")} label\\).*pi-evals exp image build`));
+	assert.equal(old.calls().filter((c) => c[0] === "run").length, 0, "no self-check container for an image without Herdr");
+	const silent = selfCheckDocker({ label: "0.9.5", report: "", exit: 125 });
+	await assert.rejects(check(silent.bin), /failed the Herdr self-check: no report \(exit 125\)/);
+	const stale = selfCheckDocker({ label: "0.9.5", report: `${JSON.stringify(passing({ expDispatchSha: "0".repeat(64) }))}\n` });
+	await assert.rejects(check(stale.bin), /exp-dispatch\.ts differs.*image build/);
+});
+
+// --- 3. the network policy reaches children ------------------------------------------------------------------------
+
+test("network: a child pane with a network interface, open egress or without the trial env is refused", () => {
+	const want = { herdr: "herdr 0.9.5", uid: 501, expDispatchSha: expDispatchSha() };
+	assert.equal(selfCheckRefusal(passing(), want), undefined);
+	const child = passing().child!;
+	assert.match(selfCheckRefusal(passing({ child: { ...child, interfaces: ["lo", "eth0"] } }), want) ?? "", /child pane.*eth0.*network/);
+	assert.match(selfCheckRefusal(passing({ child: { ...child, egress: "open" } }), want) ?? "", /child pane reached the network/);
+	assert.match(selfCheckRefusal(passing({ child: { ...child, env: { ...child.env, PI_OFFLINE: null } } }), want) ?? "", /child pane.*PI_OFFLINE/);
+	assert.match(selfCheckRefusal(passing({ child: { ...child, uid: 0 } }), want) ?? "", /child pane ran as uid 0, not 501/);
+	assert.match(selfCheckRefusal(passing({ child: undefined }), want) ?? "", /no child pane/);
+	assert.match(selfCheckRefusal(passing({ herdr: "herdr 0.9.4" }), want) ?? "", /herdr 0\.9\.4.*label says herdr 0\.9\.5/);
+});
+
+const spec = (over: Partial<TrialContainer> = {}): TrialContainer => ({
+	name: "pi-evals-r-t",
+	image: "pi-evals-runner:x-r2",
+	runId: "r",
+	user: "501:20",
+	workDir: "/tmp/box/work",
+	agentDir: "/state/t/agent",
+	sessionDir: "/state/t/session",
+	suiteDir: tempRoot,
+	sockets: { kind: "dir", path: "/tmp/pi-evals-s" },
+	...over,
+});
+
+test("network: a dispatch runner is one network-less container whose children share its namespace and env", () => {
+	const { args } = trialDockerArgs(spec({ dispatch: { maxConcurrent: 2, maxLaunches: 5 } }), ["--mode", "rpc"]);
+	const at = (flag: string) => args[args.indexOf(flag) + 1];
+	assert.equal(at("--network"), "none");
+	assert.ok(args.includes("-i"), "stdin stays open for the RPC driver");
+	assert.equal(at("--memory"), "9g", "3 GiB per pi that can run at once");
+	const env = Object.fromEntries(args.flatMap((a, i) => (args[i - 1] === "-e" ? [a.split("=") as [string, string]] : [])));
+	assert.equal(env.EXP_DISPATCH_MAX_CONCURRENT, "2");
+	assert.equal(env.EXP_DISPATCH_MAX_LAUNCHES, "5");
+	assert.equal(env.PI_OFFLINE, "1");
+	assert.equal(env.PATH, undefined, "the image's PATH unless --pi is mounted");
+	const i = args.indexOf(IN.entry);
+	assert.deepEqual(args.slice(i - 1, i + 5), ["node", IN.entry, "node", IN.dispatch, "pi", "--mode"], "the model forwarder first, then Herdr, then pi");
+	const plain = trialDockerArgs(spec(), ["-p", "x"]).args;
+	assert.ok(!plain.includes("-i") && !plain.includes(IN.dispatch), "single-agent trials are unchanged");
+	const probe = trialDockerArgs(spec({ dispatch: { maxConcurrent: 1, maxLaunches: 1 }, piBin: "/x/pi" }), []).args;
+	assert.ok(probe.some((a) => a.startsWith(`PATH=${IN.pi.replace(/\/pi$/, "")}:`)), "children find the mounted pi first");
+});
+
+test("children: the main's command and the agent dir name container paths, the image's exp-dispatch and no host home", () => {
+	const s = dispatchSuite();
+	const c = spec({ suiteDir: s.dir });
+	const at = (p: string) => (p.startsWith(s.dir) ? `${IN.suite}${p.slice(s.dir.length)}` : p === c.sessionDir ? IN.session : p);
+	const args = dispatchArgs(s, "bare", c.sessionDir, { at, expDispatch: IN.expDispatch });
+	const ext = args.flatMap((a, i) => (a === "-e" ? [args[i + 1]] : []));
+	assert.deepEqual(ext, [`${IN.suite}/vendor/pi-herdr-agents/pi-extension/subagents/index.ts`, IN.expDispatch, `${IN.suite}/vendor/ledger.ts`]);
+	assert.equal(args[args.indexOf("--session-dir") + 1], IN.session);
+	const settings = JSON.parse(dispatchAgentFiles(s, "bare", { at, expDispatch: IN.expDispatch, home: IN.home })["settings.json"] as string);
+	assert.deepEqual(settings.extensions.slice(4), [`${IN.suite}/vendor/ledger.ts`, IN.expDispatch]);
+	assert.deepEqual(settings.skills, [`!${IN.home}/.agents/skills/**`]);
+});
+
+// A stand-in for the RPC main inside the runner container: it records its docker argv, writes a main session that
+// launched one child and the child's session into the mounted dirs, answers the driver, and on stdin's end prints the
+// dispatch entry's report.
+const FAKE_MAIN = `#!/usr/bin/env node
+const fs = require("fs"), path = require("path");
+const a = process.argv.slice(2);
+fs.writeFileSync(process.env.FAKE_ARGV, JSON.stringify(a));
+const mount = (to) => { for (let i = 0; i < a.length; i++) if (a[i] === "-v" && a[i + 1].endsWith(":" + to)) return a[i + 1].slice(0, -(to.length + 1)); };
+const session = mount("/exp/session"), agent = mount("/exp/agent");
+const line = (o) => JSON.stringify(o) + "\\n";
+const usage = { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: { total: 0.5 } };
+const stamp = { type: "custom", customType: "exp-arm-stamp", data: { skills: [], tools: ["read"], appendChars: 0, appendSha: "" } };
+const childIn = "/exp/agent/sessions/--work--/c.jsonl";
+fs.mkdirSync(path.join(agent, "sessions", "--work--"), { recursive: true });
+fs.writeFileSync(path.join(agent, "sessions", "--work--", "c.jsonl"), [{ type: "session", timestamp: "2026-11-30T00:00:00Z" }, stamp, { type: "message", timestamp: "2026-11-30T00:00:09Z", message: { role: "assistant", content: [{ type: "text", text: "Done." }], usage } }].map(line).join(""));
+fs.writeFileSync(path.join(session, "main.jsonl"), [
+  { type: "session", timestamp: "2026-11-30T00:00:00Z" }, stamp,
+  { type: "message", message: { role: "user", content: [{ type: "text", text: "go" }] } },
+  { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "s1", name: "subagent", arguments: { name: "kid" } }], usage } },
+  { type: "message", message: { role: "toolResult", toolCallId: "s1", toolName: "subagent", isError: false, details: { name: "kid", sessionFile: childIn } } },
+  { type: "custom", customType: "exp-dispatch", data: { launches: 1, blocked: 0, results: 1, maxConcurrentSeen: 1 } },
+  { type: "message", message: { role: "assistant", content: [{ type: "text", text: "The child did it." }], usage } },
+].map(line).join(""));
+const out = (r) => process.stdout.write(JSON.stringify(r) + "\\n");
+let buf = "";
+process.stdin.on("data", (c) => {
+  buf += c; let i;
+  while ((i = buf.indexOf("\\n")) >= 0) {
+    const cmd = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
+    if (cmd.type !== "prompt") continue;
+    if (cmd.message === "/exp-busy") {
+      out({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "handled" } });
+      out({ type: "extension_ui_request", id: "n", method: "notify", message: 'exp-busy {"busy":false}' });
+    } else {
+      out({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } });
+      out({ type: "agent_start" }); setTimeout(() => out({ type: "agent_settled" }), 20);
+    }
+  }
+});
+process.stdin.on("end", () => { process.stderr.write("${DISPATCH_REPORT_PREFIX}" + JSON.stringify({ ok: true, workspaceClosed: true, leftover: 2 }) + "\\n"); process.exit(0); });
+`;
+
+test("children: a sandboxed dispatch trial runs the main in its one container, and its children are graded", async () => {
+	const s = dispatchSuite();
+	const fixture = buildFixture(s, s.tasks[0]!, mkdtempSync(join(tempRoot, "fx-")));
+	const dir = mkdtempSync(join(tempRoot, "dk-"));
+	writeFileSync(join(dir, "main.cjs"), FAKE_MAIN);
+	const argvFile = join(dir, "argv.json");
+	// The runner execs the fake main (stdin and all); the diff container leaves a patch; everything else is quick.
+	const onRun = `case "$*" in *${IN.dispatch}*) FAKE_ARGV=${JSON.stringify(argvFile)} exec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(dir, "main.cjs"))} "$@";; esac
+for x in "$@"; do case "$x" in *:/out) o="\${x%%:/out}"; : > "$o/diff.patch"; a=("$@"); printf '{"status":0,"head":"%s"}' "\${a[$(($#-2))]}" > "$o/state.json";; esac; done`;
+	const d = fakeDocker(dir, { quick: true, onRun });
+	let registered: number | undefined;
+	const sandbox = {
+		runId: "r", user: "501:20", env: { PATH: process.env.PATH }, checkDaemon: async () => undefined,
+		image: "runner:2", docker: d.bin, confirmMs: 800, sockets: { kind: "dir", path: "/tmp/pi-evals-s" },
+		proxy: { endpoint: { kind: "unix", path: "/x" }, register: (_k: string, max?: number) => ((registered = max), "m"), unregister() {}, requests: () => 7, close: async () => {} },
+		broker: { endpoint: { kind: "unix", path: "/y" }, register: () => "e", unregister: async () => ({ confirmed: true, leftovers: [] }), runs: () => 0, close: async () => {} },
+	} as unknown as TrialSandbox;
+	const runDir = mkdtempSync(join(tempRoot, "run-"));
+	const r = await runTrial({ tmpRoot: tempRoot, suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir, fixture, sandbox });
+	const argv = JSON.parse(readFileSync(argvFile, "utf8")) as string[];
+	assert.equal(argv[argv.indexOf("--network") + 1], "none");
+	assert.ok(argv.includes("-i"));
+	assert.equal(d.calls().filter((c) => c.includes(IN.dispatch)).length, 1, "one runner container for main and children");
+	assert.equal(argv[argv.indexOf("--mode") + 1], "rpc");
+	assert.equal(registered, 400 * (1 + 5), "the model request cap covers every launch");
+	const trialDir = join(runDir, "trials", "t1", "bare", "1");
+	const settings = JSON.parse(readFileSync(join(trialDir, "agent", "settings.json"), "utf8"));
+	assert.ok(settings.extensions.includes(IN.expDispatch) && settings.extensions.every((e: string) => !e.startsWith(s.dir)), "container paths only");
+	assert.equal(r.invalid, undefined, String(r.invalid));
+	assert.equal(r.children?.length, 1);
+	assert.equal(r.children?.[0]?.name, "kid");
+	assert.deepEqual({ leftover: r.dispatch?.leftover, aliveAfter: r.dispatch?.aliveAfter, workspaceClosed: r.dispatch?.workspaceClosed, launches: r.dispatch?.launches }, { leftover: 2, aliveAfter: 0, workspaceClosed: true, launches: 1 });
+	const outcome = JSON.parse(readFileSync(join(trialDir, "outcome.json"), "utf8"));
+	assert.equal(outcome.sandbox.modelRequests, 7);
+});
+
+// --- real Docker ---------------------------------------------------------------------------------------------------
+
+const hostPi = (() => {
+	try {
+		return execFileSync("pi", ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+	} catch {
+		return undefined;
+	}
+})();
+const image = process.env.PI_EVALS_RUNNER_IMAGE ?? (hostPi ? runnerImageTag(hostPi) : "");
+const skip = !image || !imageId(image) ? `needs Docker and the runner image ${image || "(no pi on PATH)"}: pi-evals exp image build` : false;
+
+test("real Docker: the runner image's Herdr starts headless and its child pane has loopback only", { skip }, async () => {
+	const uid = process.getuid?.() ?? 1000;
+	const r = await dispatchSelfCheck({ image, user: `${uid}:${process.getgid?.() ?? 1000}`, runId: "selfcheck-test", checkDaemon: async () => undefined });
+	assert.match(r.herdr, /^herdr \d/);
+	assert.deepEqual(r.child.interfaces, ["lo"]);
+	assert.match(r.child.egress, /^blocked/);
+});

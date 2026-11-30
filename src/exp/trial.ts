@@ -18,13 +18,14 @@ import { runScreenshot, type ScreenshotRaw } from "./artifacts.ts";
 import { cloneTree, git, gitHardenEnv, gitRaw, restoreGitMeta } from "./fixture.ts";
 import { type Efficiency, efficiency, findLeak, gradeTranscript, readSession, shouldNotOutcome } from "./grade.ts";
 import { closeWorkspace, createWorkspace, type HerdrLab, herdrEnv, sweepProcesses, trialProcesses } from "./herdr-lab.ts";
-import { runRpc } from "./rpc.ts";
+import { type RpcRun, runRpc } from "./rpc.ts";
 import { CappedFile, DEFAULT_LIMITS, DEFAULT_MIN_FREE, type DiskBudget, type GradeLimits } from "./sandbox/budget.ts";
-import { cidOf, confirmGone, createChecked, containerPath, dockerAsync, proxyModelsJson, type TrialContainer, trialDockerArgs } from "./sandbox/container.ts";
+import { cidOf, confirmGone, createChecked, containerPath, dockerAsync, IN, proxyModelsJson, type TrialContainer, trialDockerArgs } from "./sandbox/container.ts";
+import { dispatchReport } from "./sandbox/dispatch-check.ts";
 import { type ExecBroker, labelOf } from "./sandbox/exec-broker.ts";
 import { measureTree, sessionOverCaps, watchDisk } from "./sandbox/disk-watch.ts";
 import { diffInContainer, keepPlainFiles, PATCH_NAME, reclaimTree, runGrader, stopReason } from "./sandbox/grader.ts";
-import { dummyAuthJson, type ModelProxy } from "./sandbox/model-proxy.ts";
+import { DEFAULT_MAX_REQUESTS, dummyAuthJson, type ModelProxy } from "./sandbox/model-proxy.ts";
 import { type Arm, herdrAgentsEntry, type Suite, type Task } from "./task.ts";
 
 export interface TrialOutcomeRaw {
@@ -235,26 +236,38 @@ const armOf = (suite: Suite, arm: string): Arm => {
  * resources. No --append-system-prompt and no -nc: the arm's prompt comes from APPEND_SYSTEM.md, as for the children,
  * and main and children both read the work dir's AGENTS.md.
  */
-export function dispatchArgs(suite: Suite, arm: string, sessionDir: string): string[] {
+export function dispatchArgs(suite: Suite, arm: string, sessionDir: string, o: DispatchPaths = {}): string[] {
 	if (!suite.dispatch) throw new Error(`${suite.dir} is not a dispatch suite`);
 	const a = armOf(suite, arm);
-	const args = ["--mode", "rpc", "--model", suite.model, "--models", suite.model, "--thinking", suite.thinking, "-ns", "-ne", "-np", "--no-mcp", "--no-themes", "-na", "--offline", "--session-dir", sessionDir];
-	args.push("-e", herdrAgentsEntry(suite.dispatch.herdrAgents), "-e", expDispatchPath());
-	for (const e of [...suite.extensions, ...a.extensions]) args.push("-e", e);
-	for (const s of a.skills) args.push("--skill", s);
+	const at = o.at ?? ((p: string) => p);
+	const args = ["--mode", "rpc", "--model", suite.model, "--models", suite.model, "--thinking", suite.thinking, "-ns", "-ne", "-np", "--no-mcp", "--no-themes", "-na", "--offline", "--session-dir", at(sessionDir)];
+	args.push("-e", at(herdrAgentsEntry(suite.dispatch.herdrAgents)), "-e", o.expDispatch ?? expDispatchPath());
+	for (const e of [...suite.extensions, ...a.extensions]) args.push("-e", at(e));
+	for (const s of a.skills) args.push("--skill", at(s));
 	return args;
+}
+
+/**
+ * Where a dispatch trial's processes see its files: `at` maps a host path (the trial container's paths in a sandboxed
+ * trial), `expDispatch` is the experiment extension (the image's copy), `home` the HOME whose skills are excluded.
+ */
+export interface DispatchPaths {
+	at?: (path: string) => string;
+	expDispatch?: string;
+	home?: string;
 }
 
 const TASK_CATEGORIES = ["coding", "complex-coding", "review", "recon", "qa", "architecture", "docs"];
 
 /** The trial agent dir a dispatch trial's children start from: the same arm as the main, the suite's model only. */
-export function dispatchAgentFiles(suite: Suite, arm: string): Record<string, string> {
+export function dispatchAgentFiles(suite: Suite, arm: string, o: DispatchPaths = {}): Record<string, string> {
 	if (!suite.dispatch) throw new Error(`${suite.dir} is not a dispatch suite`);
 	const a = armOf(suite, arm);
+	const at = o.at ?? ((p: string) => p);
 	const settings = {
-		extensions: ["-builtin:mcp", "-builtin:tool-search", "-builtin:codemode", "-builtin:llama.cpp", ...suite.extensions, ...a.extensions, expDispatchPath()],
+		extensions: ["-builtin:mcp", "-builtin:tool-search", "-builtin:codemode", "-builtin:llama.cpp", ...[...suite.extensions, ...a.extensions].map(at), o.expDispatch ?? expDispatchPath()],
 		// Children run without -ns, and pi always discovers the user's ~/.agents/skills: exclude them, as -ns does for the main.
-		skills: [...a.skills, `!${join(homedir(), ".agents", "skills")}/**`],
+		skills: [...a.skills.map(at), `!${o.home ?? homedir()}/.agents/skills/**`],
 		defaultProjectTrust: "never",
 	};
 	const config = {
@@ -632,7 +645,8 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 	const limits = { ...DEFAULT_LIMITS, ...sb.limits };
 	const key = `${task.id}/${arm}/${n}`;
 	const deadline = t.startedAt.getTime() + t.timeoutMs;
-	const modelToken = sb.proxy.register(key);
+	// Main and children share the trial's token: a dispatch trial's cap covers every agent it may run.
+	const modelToken = sb.proxy.register(key, suite.dispatch ? DEFAULT_MAX_REQUESTS * (1 + suite.dispatch.maxLaunches) : undefined);
 	const execToken = task.exec ? sb.broker.register({ trial: key, image: task.exec.image, workDir: t.workDir, workdir: task.exec.workdir, platform: task.exec.platform, deadline }) : undefined;
 	let revoked: Promise<{ confirmed: boolean; leftovers: string[] } | undefined> | undefined;
 	const revokeAll = () => {
@@ -675,9 +689,11 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 		const passwd = join(t.box, "passwd");
 		writeFileSync(passwd, (uid === "0" ? "" : "root:x:0:0:root:/root:/bin/bash\n") + `trial:x:${uid}:${gid}:trial:/home/trial:/bin/bash\n`);
 		const name = `pi-evals-${labelOf(sb.runId)}-${labelOf(key)}`.slice(0, 180) + `-${Math.random().toString(36).slice(2, 8)}`;
-		const c: TrialContainer = { name, image: sb.image, runId: sb.runId, user: sb.user, workDir: t.workDir, agentDir: t.agentDir, sessionDir: t.sessionDir, suiteDir: suite.dir, sockets: sb.sockets, homeIsWork: task.home === "work", piBin: spec.piBin, execToken, passwd };
+		const c: TrialContainer = { name, image: sb.image, runId: sb.runId, user: sb.user, workDir: t.workDir, agentDir: t.agentDir, sessionDir: t.sessionDir, suiteDir: suite.dir, sockets: sb.sockets, homeIsWork: task.home === "work", piBin: spec.piBin, execToken, passwd, ...(suite.dispatch ? { dispatch: { maxConcurrent: suite.dispatch.maxConcurrent, maxLaunches: suite.dispatch.maxLaunches } } : {}) };
 		const inside = (p: string) => containerPath(p, c);
 		let stopped = true;
+		// A dispatch main is driven over the container's stdin (RPC); its run's details are kept here.
+		let rpc: RpcRun | undefined;
 		const run = async (piArgv: string[], suffix: string) => {
 			const one = `${name}${suffix}`;
 			const cidfile = join(t.box, `runner${suffix}.cid`);
@@ -694,28 +710,35 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 					if (c.id) ref = c.id;
 					daemonError = c.refused;
 					if (daemonError || halt.signal.aborted) return { exit: null, signal: null, timedOut: false };
-					args = ["start", "-a", ref];
+					args = ["start", "-a", ...(suite.dispatch ? ["-i"] : []), ref];
 				}
 				current = { cidfile, name: one, ...(verify ? { id: ref } : {}) };
-				return await runAgent(docker, args, t.workDir, launchEnv, t.trialDir, Math.max(0, deadline - Date.now()), suffix, () => {
+				const onTimeout = () => {
 					void revokeAll();
 					void dockerAsync(docker, ["rm", "-f", cidOf(cidfile) ?? ref], { env, timeoutMs: 30_000 });
-				}, { eventBytes: limits.eventBytes, stderrBytes: limits.stderrBytes, budget: sb.budget, halt: halt.signal });
+				};
+				const capped = { eventBytes: limits.eventBytes, stderrBytes: limits.stderrBytes, budget: sb.budget };
+				if (suite.dispatch) {
+					rpc = await runRpc({ bin: docker, args, cwd: t.workDir, env: launchEnv, trialDir: t.trialDir, timeoutMs: Math.max(0, deadline - Date.now()), prompt: task.prompt.trim(), followUp: suite.followUp, capped, halt: halt.signal, onKill: onTimeout });
+					return { exit: rpc.exit, signal: rpc.signal, timedOut: rpc.timedOut };
+				}
+				return await runAgent(docker, args, t.workDir, launchEnv, t.trialDir, Math.max(0, deadline - Date.now()), suffix, onTimeout, { ...capped, halt: halt.signal });
 			} finally {
 				// The CLI ending says nothing about the container: until Docker confirms it gone it may still write.
 				if (!(await confirmGone(cidOf(cidfile) ?? ref, docker, env, sb.confirmMs, verify))) stopped = false;
 				current = undefined;
 			}
 		};
-		const args = piArgs(suite, task, arm, t.sessionDir, undefined, inside);
+		const args = suite.dispatch ? dispatchArgs(suite, arm, t.sessionDir, { at: inside, expDispatch: IN.expDispatch }) : piArgs(suite, task, arm, t.sessionDir, undefined, inside);
 		const recorded = trialDockerArgs(c, args).args;
 		if (sb.user === "0:0") recorded[0] = "create"; // start -a uses the ID returned by this create
-		writeFileSync(join(t.trialDir, "command.json"), `${JSON.stringify({ bin: docker, args: recorded, cwd: t.workDir, isolation: "container", pi: args }, null, 2)}\n`);
+		writeFileSync(join(t.trialDir, "command.json"), `${JSON.stringify({ bin: docker, args: recorded, cwd: t.workDir, isolation: "container", pi: args, ...(suite.dispatch ? { mode: "rpc", herdr: "in-container" } : {}) }, null, 2)}\n`);
 		// Each stage checks the run's stop before it starts: a stopped run starts no runner.
 		let r = stopReason(sb.stop) ? { exit: null, signal: null, timedOut: false } : await run(args, "");
-		let followedUp = false;
-		// The session dir is listed only when a follow-up would run, and only with the runner confirmed gone.
-		const wantFollowUp = stopped && !disk.over() && !stopReason(sb.stop) && Boolean(suite.followUp) && r.exit === 0 && !r.timedOut && deadline - Date.now() > 0;
+		let followedUp = rpc?.followedUp ?? false;
+		// The session dir is listed only when a follow-up would run, and only with the runner confirmed gone. A dispatch
+		// main got its follow-up over RPC, in the same container.
+		const wantFollowUp = !suite.dispatch && stopped && !disk.over() && !stopReason(sb.stop) && Boolean(suite.followUp) && r.exit === 0 && !r.timedOut && deadline - Date.now() > 0;
 		const first = wantFollowUp ? findSessionSafe(t.sessionDir) : undefined;
 		if (wantFollowUp && first && suite.followUp) {
 			const more = piArgs(suite, task, arm, t.sessionDir, { session: first, prompt: suite.followUp }, inside);
@@ -737,7 +760,15 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 				: rv && !rv.confirmed
 				? `exec containers not confirmed gone: ${rv.leftovers.join(", ") || "docker ps failed"}`
 				: undefined;
-		return { r, followedUp, diskOver: fin.over, sandbox: { modelRequests: sb.proxy.requests(key), execRuns: sb.broker.runs(key), stopped, ...(error ? { error } : {}), ...(fin.over ? { disk: { growth: fin.growth } } : {}) } };
+		// The dispatch entry's teardown report; every process of the trial ended with its container.
+		let dispatch: DispatchRaw | undefined;
+		if (suite.dispatch) {
+			const rep = rpc ? dispatchReport(rpc.stderrTail) : undefined;
+			const entryError = rep && !rep.ok ? `herdr ${rep.step ?? "start"}: ${rep.error ?? "failed"}` : undefined;
+			// A runner Docker did not confirm gone counts as still alive.
+			dispatch = { waitedMs: rpc?.waitedMs ?? 0, probes: rpc?.probes ?? 0, workspaceClosed: rep?.workspaceClosed === true, leftover: rep?.leftover ?? 0, aliveAfter: stopped ? 0 : 1, ...(entryError ?? rpc?.error ? { error: entryError ?? rpc?.error } : {}) };
+		}
+		return { r, followedUp, diskOver: fin.over, dispatch, sandbox: { modelRequests: sb.proxy.requests(key), execRuns: sb.broker.runs(key), stopped, ...(error ? { error } : {}), ...(fin.over ? { disk: { growth: fin.growth } } : {}) } };
 	} finally {
 		sb.stop?.removeEventListener("abort", onStop);
 		await disk.stop();
@@ -758,14 +789,14 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 	const agentDir = join(trialDir, "agent");
 	mkdirSync(agentDir, { recursive: true });
 	if (suite.dispatch) {
-		for (const [name, content] of Object.entries(dispatchAgentFiles(suite, arm))) {
+		// A sandboxed trial's children read the agent dir inside the container: its paths are the container's.
+		const inside = spec.sandbox ? { at: (p: string) => containerPath(p, { workDir, agentDir, sessionDir: join(trialDir, "session"), suiteDir: suite.dir }), expDispatch: IN.expDispatch, home: IN.home } : {};
+		for (const [name, content] of Object.entries(dispatchAgentFiles(suite, arm, inside))) {
 			mkdirSync(join(agentDir, name, ".."), { recursive: true });
 			writeFileSync(join(agentDir, name), content);
 		}
 	} else writeFileSync(join(agentDir, "settings.json"), "{}\n");
-	if (spec.sandbox) {
-		if (suite.dispatch) throw new Error("a dispatch suite runs only with --unsafe-host until Herdr runs in the trial container");
-	} else if (spec.authFile && existsSync(spec.authFile)) symlinkSync(spec.authFile, join(agentDir, "auth.json"));
+	if (!spec.sandbox && spec.authFile && existsSync(spec.authFile)) symlinkSync(spec.authFile, join(agentDir, "auth.json"));
 	const sessionDir = join(trialDir, "session");
 	mkdirSync(sessionDir, { recursive: true });
 	const startedAt = new Date();
@@ -779,6 +810,7 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRecord> {
 		r = s.r;
 		followedUp = s.followedUp;
 		sandboxRaw = s.sandbox;
+		dispatchRaw = s.dispatch;
 		// Over the disk watcher's limits: the raw agent and session data go, and only their sizes are kept.
 		// diskOver is set only with the runner confirmed gone: the owner's access comes back first (a trial can
 		// chmod 000 its dirs), then the delete; a delete that still fails is this trial's cleanup error.

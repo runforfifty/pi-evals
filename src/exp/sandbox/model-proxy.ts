@@ -30,8 +30,8 @@ export type ProxyEvent = { at: string; trial?: string; transport?: "sse" | "ws";
 
 export interface ModelProxy {
 	endpoint: Endpoint;
-	/** A new dummy access token for a trial; the trial's auth.json carries it. */
-	register(trial: string): string;
+	/** A new dummy access token for a trial; the trial's auth.json carries it. `maxRequests` overrides the proxy's cap. */
+	register(trial: string, maxRequests?: number): string;
 	unregister(token: string): void;
 	/** Accepted requests per trial so far. */
 	requests(trial: string): number;
@@ -124,6 +124,7 @@ export async function startModelProxy(options: {
 	const max = options.maxRequests ?? DEFAULT_MAX_REQUESTS;
 	const trials = new Map<string, string>();
 	const counts = new Map<string, number>();
+	const caps = new Map<string, number>();
 	const sockets = new Set<Duplex>();
 	const emit = (e: Omit<ProxyEvent, "at">) => options.onEvent?.({ at: new Date().toISOString(), ...e });
 
@@ -135,7 +136,7 @@ export async function startModelProxy(options: {
 		const trial = token ? trials.get(token) : undefined;
 		if (!trial) return { status: 401, reason: "token" };
 		const n = (counts.get(trial) ?? 0) + 1;
-		if (n > max) return { status: 403, reason: "request_limit" };
+		if (n > (caps.get(trial) ?? max)) return { status: 403, reason: "request_limit" };
 		counts.set(trial, n);
 		return { trial };
 	};
@@ -250,9 +251,11 @@ export async function startModelProxy(options: {
 	const endpoint = await listen(server, options.listen);
 	return {
 		endpoint,
-		register(trial) {
+		register(trial, maxRequests) {
 			const token = dummyAccessToken();
 			trials.set(token, trial);
+			if (maxRequests !== undefined) caps.set(trial, maxRequests);
+			else caps.delete(trial);
 			return token;
 		},
 		unregister(token) {
