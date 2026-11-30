@@ -428,7 +428,7 @@ export interface ChildSessionCheck {
 	onDisk: number;
 	/** Reported sessions with no file on disk. */
 	missing: string[];
-	/** Reported sessions that match more than one file by name, and so none. */
+	/** Reported sessions that match more than one file by name, or a file another reported session matched: none. */
 	ambiguous: string[];
 	/**
 	 * Sessions on disk no launch reported: an agent started with the trial's agent dir outside the dispatch tool, which
@@ -438,15 +438,20 @@ export interface ChildSessionCheck {
 }
 
 /**
- * The file a reported child session is, or why there is none: its path as reported (an unsafe-host trial), under the
- * trial's agent dir for a container path (`/exp/agent/...`), else the one file on disk with its name.
+ * The file a reported child session is, or why there is none. A container path (`/exp/agent/...`) or a path under the
+ * trial's agent dir matches only that exact file. Any other path (a record from a run dir that has moved) falls back
+ * to the one file on disk with its name. A file another reported session already matched is never matched again.
  */
-export function childFileOf(trialDir: string, reported: string, disk: string[]): { file: string } | { missing: true } | { ambiguous: number } {
+export function childFileOf(trialDir: string, reported: string, disk: string[], claimed: ReadonlyMap<string, string> = new Map()): { file: string } | { missing: true } | { ambiguous: number } | { claimedBy: string } {
 	const agent = join(trialDir, "agent");
-	const mapped = reported.startsWith(`${IN.agent}/`) ? join(agent, reported.slice(IN.agent.length + 1)) : reported;
-	if (disk.includes(mapped)) return { file: mapped };
+	const exact = reported.startsWith(`${IN.agent}/`) ? join(agent, reported.slice(IN.agent.length + 1)) : reported.startsWith(`${agent}/`) ? join(reported) : undefined;
+	const pick = (file: string) => {
+		const by = claimed.get(file);
+		return by !== undefined && by !== reported ? { claimedBy: by } : { file };
+	};
+	if (exact !== undefined) return disk.includes(exact) ? pick(exact) : { missing: true };
 	const named = disk.filter((f) => basename(f) === basename(reported));
-	if (named.length === 1) return { file: named[0] as string };
+	if (named.length === 1) return pick(named[0] as string);
 	return named.length ? { ambiguous: named.length } : { missing: true };
 }
 
@@ -482,13 +487,19 @@ function gradeChildren(trialDir: string, mainEntries: unknown[], forbidden: stri
 	const owner = new Map<string, { name?: string; agent?: string; model?: string }>();
 	const check: ChildSessionCheck = { reported: bySession.size, onDisk: disk.length, missing: [], ambiguous: [] };
 	let evidence: string | undefined;
+	const claimed = new Map<string, string>();
 	for (const [reported, who] of bySession) {
-		const hit = childFileOf(trialDir, reported, disk);
+		const hit = childFileOf(trialDir, reported, disk, claimed);
 		const label = who.name ?? basename(reported);
-		if ("file" in hit) owner.set(hit.file, { ...owner.get(hit.file), ...who });
-		else if ("missing" in hit) {
+		if ("file" in hit) {
+			claimed.set(hit.file, reported);
+			owner.set(hit.file, { ...owner.get(hit.file), ...who });
+		} else if ("missing" in hit) {
 			check.missing.push(reported);
 			evidence ??= `the session of launched child ${label} (${reported}) is missing`;
+		} else if ("claimedBy" in hit) {
+			check.ambiguous.push(reported);
+			evidence ??= `the session of launched child ${label} (${reported}) is the file already matched to ${hit.claimedBy}`;
 		} else {
 			check.ambiguous.push(reported);
 			evidence ??= `the session of launched child ${label} (${reported}) matches ${hit.ambiguous} session files`;

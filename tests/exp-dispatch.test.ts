@@ -308,3 +308,26 @@ test("grade: a child session on disk that no subagent launch reported is an anom
 	assert.deepEqual(r.dispatch?.childSessions, { reported: 1, onDisk: 2, missing: [], ambiguous: [], unlaunched: [stray] });
 	assert.equal(r.children?.length, 2, "the stray session is still graded and counted");
 });
+
+test("grade: a container path matches only its own file; no two reported children may share one file", () => {
+	// Two children with the same file name in different dirs; one session is gone. The survivor is not the lost one's.
+	const t = dispatchTrial();
+	const main = join(t.trialDir, "session", "main.jsonl");
+	const lost = "/exp/agent/sessions/--gone--/c.jsonl";
+	const extra = [
+		{ type: "message", message: { role: "toolResult", toolCallId: "s2", toolName: "subagent", isError: false, details: { name: "lost", sessionFile: lost } } },
+	].map(line).join("");
+	writeFileSync(main, readFileSync(main, "utf8").replace(JSON.stringify(t.childFile), JSON.stringify("/exp/agent/sessions/--w--/c.jsonl")) + extra);
+	const r = gradeTrial({ suite: t.s, task: t.s.tasks[0], arm: "routed", n: 1, trialDir: t.trialDir });
+	assert.equal(r.valid, false);
+	assert.match(r.invalid ?? "", /^child_evidence: the session of launched child lost \(\/exp\/agent\/sessions\/--gone--\/c\.jsonl\) is missing/);
+	assert.deepEqual(r.dispatch?.childSessions?.missing, [lost]);
+	// Old records (another host path) fall back to the file name, but a file is claimed once.
+	const o = dispatchTrial();
+	const om = join(o.trialDir, "session", "main.jsonl");
+	const twice = [{ type: "message", message: { role: "toolResult", toolCallId: "s3", toolName: "subagent", isError: false, details: { name: "second", sessionFile: "/old/run-b/agent/sessions/y/c.jsonl" } } }].map(line).join("");
+	writeFileSync(om, readFileSync(om, "utf8").replace(JSON.stringify(o.childFile), JSON.stringify("/old/run-a/agent/sessions/x/c.jsonl")) + twice);
+	const r2 = gradeTrial({ suite: o.s, task: o.s.tasks[0], arm: "routed", n: 1, trialDir: o.trialDir });
+	assert.match(r2.invalid ?? "", /^child_evidence: the session of launched child second \(\/old\/run-b\/agent\/sessions\/y\/c\.jsonl\) is the file already matched to \/old\/run-a\/agent\/sessions\/x\/c\.jsonl/);
+	assert.deepEqual(r2.dispatch?.childSessions?.ambiguous, ["/old/run-b/agent/sessions/y/c.jsonl"]);
+});
