@@ -11,7 +11,7 @@ import { gitHardenEnv, restoreGitMeta } from "../src/exp/fixture.ts";
 import { sandboxRefusal, unsafeHostRefusal } from "../src/exp/run.ts";
 import { containerPath, IN, proxyModelsJson, trialDockerArgs, trialEnv, type TrialContainer } from "../src/exp/sandbox/container.ts";
 import { execDockerArgs, parseArgv, startExecBroker } from "../src/exp/sandbox/exec-broker.ts";
-import { CODEX_PATH, dummyAccessToken, dummyAuthJson, refusePath, startModelProxy } from "../src/exp/sandbox/model-proxy.ts";
+import { CODEX_PATH, dummyAccessToken, dummyAuthJson, refusePath, startModelProxy, wsClientCounter } from "../src/exp/sandbox/model-proxy.ts";
 import { loadSuite } from "../src/exp/task.ts";
 import { cleanEnv, HOST_ENV_ALLOW } from "../src/exp/trial.ts";
 
@@ -41,28 +41,49 @@ async function fakeUpstream() {
 		});
 	});
 	server.on("upgrade", (req, socket) => {
-		seen.push({ method: req.method, url: req.url, headers: req.headers, body: "" });
+		const entry = { method: req.method, url: req.url, headers: req.headers, body: "" };
+		seen.push(entry);
+		socket.on("error", () => {});
 		socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: x\r\n\r\n");
-		socket.on("data", (d) => socket.write(`echo:${d}`));
+		socket.on("data", (d) => {
+			entry.body += d;
+			socket.write(`echo:${d}`);
+		});
 	});
 	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
 	return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, seen, close: () => server.close() };
 }
 
 /** One raw HTTP exchange over the proxy's endpoint; resolves with everything the proxy sent back. */
-function raw(endpoint: { kind: string; path?: string; port?: number }, text: string, opts: { holdOpen?: boolean; afterMs?: number } = {}): Promise<string> {
+function raw(endpoint: { kind: string; path?: string; port?: number }, text: string | Buffer, opts: { holdOpen?: boolean; afterMs?: number; then?: Buffer } = {}): Promise<string> {
 	return new Promise((resolve, reject) => {
 		const c = endpoint.kind === "unix" ? connect(endpoint.path as string) : connect(endpoint.port as number, "127.0.0.1");
 		let out = "";
+		let sent = false;
 		c.on("data", (d) => {
 			out += d;
+			// A WebSocket client sends its frames only after the 101.
+			if (opts.then && !sent && out.includes("\r\n\r\n")) {
+				sent = true;
+				c.write(opts.then);
+			}
 			if (opts.holdOpen && out.includes("echo:")) c.destroy();
 		});
-		c.on("error", reject);
+		// A WebSocket the proxy cuts may end in a reset: what came before it is the answer.
+		c.on("error", (e) => (opts.then ? resolve(out) : reject(e)));
 		c.on("close", () => resolve(out));
 		c.write(text);
 		if (opts.afterMs) setTimeout(() => c.end(), opts.afterMs);
 	});
+}
+
+/** One client WebSocket frame, masked with a zero key so its payload reads as itself upstream. */
+function frame(text: string, o: { op?: number; fin?: boolean; rsv?: boolean; unmasked?: boolean } = {}): Buffer {
+	const body = Buffer.from(text);
+	const b0 = (o.fin === false ? 0 : 0x80) | (o.rsv ? 0x40 : 0) | (o.op ?? 1);
+	const len = body.length < 126 ? Buffer.from([body.length]) : Buffer.concat([Buffer.from([126]), Buffer.from([body.length >> 8, body.length & 255])]);
+	len[0] |= o.unmasked ? 0 : 0x80;
+	return Buffer.concat([Buffer.from([b0]), len, o.unmasked ? Buffer.alloc(0) : Buffer.alloc(4), body]);
 }
 
 const post = (token: string, body = "{}", path = CODEX_PATH, extra = "") =>
@@ -115,9 +136,9 @@ for (const kind of ["tcp", "unix"] as const) {
 			assert.equal(s.body, '{"model":"x"}');
 			assert.ok(!JSON.stringify(s.headers).includes(token), "the dummy token is not forwarded");
 
-			const ws = await raw(proxy.endpoint, `GET ${CODEX_PATH} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\nping`, { holdOpen: true });
+			const ws = await raw(proxy.endpoint, `GET ${CODEX_PATH} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`, { holdOpen: true, then: frame("ping") });
 			assert.match(ws, /^HTTP\/1\.1 101/);
-			assert.match(ws, /echo:ping/);
+			assert.match(ws, /echo:[\s\S]*ping/);
 			const w = up.seen[1] as Seen;
 			assert.equal(w.headers.authorization, `Bearer ${REAL.token}`);
 			assert.equal(w.headers["chatgpt-account-id"], REAL.accountId);
@@ -140,6 +161,46 @@ for (const kind of ["tcp", "unix"] as const) {
 		}
 	});
 }
+
+test("proxy: a WebSocket's model requests are counted per client message, and the one over the cap never reaches upstream", async () => {
+	const up = await fakeUpstream();
+	const events: { status: number; denied?: string; transport?: string }[] = [];
+	const proxy = await startModelProxy({ listen: { kind: "tcp" }, credentials: async () => REAL, upstream: up.url, maxRequests: 2, onEvent: (e) => events.push(e) });
+	try {
+		const token = proxy.register("t1/bare/1");
+		const three = Buffer.concat([frame('{"type":"response.create","n":1}'), frame('{"type":"response.create","n":2}'), frame("", { op: 9 }), frame('{"type":"response.create","n":3}')]);
+		const out = await raw(proxy.endpoint, `GET ${CODEX_PATH} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n`, { then: three, afterMs: 1500 });
+		assert.match(out, /^HTTP\/1\.1 101/);
+		await new Promise((r) => setTimeout(r, 200));
+		const got = up.seen[0]?.body ?? "";
+		assert.match(got, /"n":1/);
+		assert.match(got, /"n":2/);
+		assert.doesNotMatch(got, /"n":3/, "the third request was forwarded past the cap");
+		assert.equal(proxy.requests("t1/bare/1"), 2, "two messages, not one connection");
+		assert.ok(events.some((e) => e.transport === "ws" && e.denied === "request_limit"));
+		assert.equal(up.seen[0]?.headers["sec-websocket-extensions"], undefined, "no compression is negotiated, so frames stay countable");
+		// At the cap, a new connection is refused at the handshake.
+		assert.match(await raw(proxy.endpoint, `GET ${CODEX_PATH} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`), /^HTTP\/1\.1 403/);
+	} finally {
+		await proxy.close();
+		up.close();
+	}
+});
+
+test("proxy: the WebSocket counter follows frames across chunks and refuses what it cannot count", () => {
+	let n = 0;
+	const c = wsClientCounter(() => ++n <= 2);
+	const a = frame("x".repeat(300));
+	const b = frame("y", { fin: false });
+	const cont = frame("z", { op: 0 });
+	const all = Buffer.concat([a, b, cont]);
+	// Split inside the extended length and inside the payload.
+	for (const piece of [all.subarray(0, 3), all.subarray(3, 150), all.subarray(150)]) assert.deepEqual(c(piece), { forward: piece.length });
+	assert.equal(n, 2, "a continuation is not a new request");
+	const third = frame("w");
+	assert.deepEqual(c(Buffer.concat([frame("", { op: 10 }), third])), { forward: frame("", { op: 10 }).length, refused: "request_limit" });
+	for (const bad of [frame("q", { rsv: true }), frame("q", { unmasked: true }), frame("q", { op: 0 }), frame("q", { op: 3 })]) assert.equal(wsClientCounter(() => true)(bad).refused, "protocol");
+});
 
 test("proxy: a request without the token is refused before its body is read", async () => {
 	let asked = 0;

@@ -75,9 +75,10 @@ export async function piCredentials(authPath: string): Promise<() => Promise<Rea
 }
 
 // Never forwarded: hop-by-hop, the trial's own auth, and anything naming the client.
-const DROP = new Set(["connection", "keep-alive", "proxy-connection", "proxy-authorization", "proxy-authenticate", "te", "trailer", "transfer-encoding", "upgrade", "host", "authorization", "chatgpt-account-id", "cookie", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"]);
+const DROP = new Set(["sec-websocket-extensions", "connection", "keep-alive", "proxy-connection", "proxy-authorization", "proxy-authenticate", "te", "trailer", "transfer-encoding", "upgrade", "host", "authorization", "chatgpt-account-id", "cookie", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"]);
 /** Headers of a 101 handshake reply passed back to the trial (Upgrade and Connection are written fresh). */
-const WS_KEEP = new Set(["sec-websocket-accept", "sec-websocket-protocol", "sec-websocket-extensions"]);
+/** No sec-websocket-extensions: compression is never negotiated, so every client frame stays countable. */
+const WS_KEEP = new Set(["sec-websocket-accept", "sec-websocket-protocol"]);
 const DROP_BACK = new Set(["connection", "keep-alive", "transfer-encoding", "set-cookie", "upgrade"]);
 
 /** The headers sent upstream: the trial's, minus DROP, plus the real credential. */
@@ -129,15 +130,24 @@ export async function startModelProxy(options: {
 	const emit = (e: Omit<ProxyEvent, "at">) => options.onEvent?.({ at: new Date().toISOString(), ...e });
 
 	/** The trial a request belongs to, or a refusal (status and reason) decided from its headers alone. */
+	/** Count one model request against the trial's cap; false once the cap is reached. */
+	const take = (trial: string) => {
+		const n = (counts.get(trial) ?? 0) + 1;
+		if (n > (caps.get(trial) ?? max)) return false;
+		counts.set(trial, n);
+		return true;
+	};
+	/**
+	 * The trial a request belongs to, or a refusal (status and reason) decided from its headers alone. A POST is one
+	 * request; a WebSocket upgrade is admitted below the cap and each of its client messages is a request (wsClientCounter).
+	 */
 	const admit = (req: IncomingMessage, upgrade: boolean): { trial: string } | { status: number; reason: string } => {
 		const path = refusePath(req.method, req.url, upgrade);
 		if (path) return { status: 403, reason: path };
 		const token = bearer(req.headers);
 		const trial = token ? trials.get(token) : undefined;
 		if (!trial) return { status: 401, reason: "token" };
-		const n = (counts.get(trial) ?? 0) + 1;
-		if (n > (caps.get(trial) ?? max)) return { status: 403, reason: "request_limit" };
-		counts.set(trial, n);
+		if (upgrade ? (counts.get(trial) ?? 0) >= (caps.get(trial) ?? max) : !take(trial)) return { status: 403, reason: "request_limit" };
 		return { trial };
 	};
 
@@ -217,8 +227,26 @@ export async function startModelProxy(options: {
 					for (let i = 0; i < ur.rawHeaders.length; i += 2) if (WS_KEEP.has(ur.rawHeaders[i].toLowerCase())) lines.push(`${ur.rawHeaders[i]}: ${ur.rawHeaders[i + 1]}`);
 					socket.write(`${lines.join("\r\n")}\r\n\r\n`);
 					if (upHead.length) socket.write(upHead);
-					if (head.length) upSocket.write(head);
-					upSocket.pipe(socket).pipe(upSocket);
+					// Client to upstream goes through the counter: each message is a model request, and the one past the cap
+					// (or a frame it cannot count) ends the connection before its header is complete upstream.
+					const count = wsClientCounter(() => take(a.trial));
+					const feed = (d: Buffer) => {
+						const r = count(d);
+						if (r.forward) upSocket.write(r.forward === d.length ? d : d.subarray(0, r.forward));
+						if (!r.refused) return true;
+						emit({ trial: a.trial, transport: "ws", status: 403, denied: r.refused });
+						socket.destroy();
+						upSocket.destroy();
+						return false;
+					};
+					if (head.length && !feed(head)) return;
+					upSocket.pipe(socket);
+					socket.on("data", (d: Buffer) => {
+						if (feed(d) && upSocket.writableNeedDrain) {
+							socket.pause();
+							upSocket.once("drain", () => socket.resume());
+						}
+					});
 					upSocket.on("error", () => socket.destroy());
 					upSocket.on("close", () => socket.destroy());
 					socket.on("close", () => upSocket.destroy());
@@ -268,5 +296,64 @@ export async function startModelProxy(options: {
 			server.closeAllConnections();
 			await closeServer(server);
 		},
+	};
+}
+
+/**
+ * Counts a WebSocket client's messages (RFC 6455) as the bytes stream past: each text or binary frame that starts a
+ * message calls `take()` once; continuations and control frames do not. Returns how many bytes of the chunk may go
+ * upstream: all of them, or those before the header of a message `take()` refused (`request_limit`) or of a frame it
+ * cannot count (`protocol`: unmasked, RSV bits from an extension, a reserved opcode, a stray continuation).
+ */
+export function wsClientCounter(take: () => boolean): (chunk: Buffer) => { forward: number; refused?: "request_limit" | "protocol" } {
+	let hdr = Buffer.alloc(0);
+	let skip = 0;
+	let fragmented = false;
+	let dead: "request_limit" | "protocol" | undefined;
+	const headerLength = (h: Buffer) => {
+		if (h.length < 2) return undefined;
+		const len7 = (h[1] as number) & 0x7f;
+		return 2 + (len7 === 126 ? 2 : len7 === 127 ? 8 : 0) + ((h[1] as number) & 0x80 ? 4 : 0);
+	};
+	return (chunk) => {
+		if (dead) return { forward: 0, refused: dead };
+		let start = hdr.length ? 0 : -1;
+		let i = 0;
+		const stop = (why: "request_limit" | "protocol") => {
+			dead = why;
+			return { forward: Math.max(0, start), refused: why };
+		};
+		while (i < chunk.length) {
+			if (skip > 0) {
+				const n = Math.min(skip, chunk.length - i);
+				skip -= n;
+				i += n;
+				continue;
+			}
+			if (!hdr.length) start = i;
+			hdr = Buffer.concat([hdr, chunk.subarray(i, i + 1)]);
+			i++;
+			const need = headerLength(hdr);
+			if (need === undefined || hdr.length < need) continue;
+			const b0 = hdr[0] as number;
+			const b1 = hdr[1] as number;
+			const op = b0 & 0x0f;
+			const fin = (b0 & 0x80) !== 0;
+			if (b0 & 0x70 || !(b1 & 0x80)) return stop("protocol");
+			if (op === 1 || op === 2) {
+				if (fragmented) return stop("protocol");
+				if (!take()) return stop("request_limit");
+				fragmented = !fin;
+			} else if (op === 0) {
+				if (!fragmented) return stop("protocol");
+				if (fin) fragmented = false;
+			} else if (op < 8 || op > 10) return stop("protocol");
+			const len7 = b1 & 0x7f;
+			const len = len7 === 126 ? hdr.readUInt16BE(2) : len7 === 127 ? hdr.readBigUInt64BE(2) : BigInt(len7);
+			if (BigInt(len) > BigInt(Number.MAX_SAFE_INTEGER)) return stop("protocol");
+			skip = Number(len);
+			hdr = Buffer.alloc(0);
+		}
+		return { forward: chunk.length };
 	};
 }
