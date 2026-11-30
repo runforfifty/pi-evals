@@ -133,10 +133,12 @@ require. The extension path is `/opt/pi-evals/exp-dispatch.ts`, and the skills e
 are measured alike: `exp-dispatch.ts` in the main blocks a `subagent` or `subagent_resume` call over either cap, a
 worktree launch, a persistent child, or a cwd outside `/work`, and children cannot launch children
 (`spawning.maxDepth: 1`). They do not bound every agent a trial could start: main and children share one uid and one
-Herdr, so an agent with a shell can start a `pi` without the tool. That is caught, not prevented. Grading matches every
-child session on disk to a launch the main reported; a session no launch reported makes the trial invalid
-(`dispatch_anomaly`, listed in `dispatch.childSessions.unlaunched`), and so does a reported child whose session is
-missing or ambiguous (`child_evidence`). The hard backstops hold whatever the agents do:
+Herdr, so an agent with a shell can start a `pi`, or any model client, without the tool, and nothing prevents it.
+Grading detects only those that leave a session file under the trial's `agent/sessions/`: every child session there
+must match a launch the main reported, and one no launch reported makes the trial invalid (`dispatch_anomaly`, listed
+in `dispatch.childSessions.unlaunched`), as does a reported child whose session is missing or ambiguous
+(`child_evidence`). An agent started with another session dir, or one that writes no session, goes unseen by grading.
+The hard backstops hold whatever the agents do:
 
 - `--pids-limit 4096` across the main, Herdr and every child;
 - `--memory` raised from 6 GiB to 3 GiB per pi that can run at once, `3 × (1 + maxConcurrent)` GiB (12 GiB for box 2's
