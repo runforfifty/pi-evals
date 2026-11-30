@@ -113,14 +113,14 @@ export async function settleAll(steps: (() => unknown)[]): Promise<void> {
 	if (first !== undefined) throw first;
 }
 
-interface Sandbox {
+export interface Sandbox {
 	trial: TrialSandbox;
 	isolation: NonNullable<RunMeta["isolation"]>;
 	pi?: string;
 	close(): Promise<void>;
 }
 
-async function openSandbox(options: RunOptions, suite: Suite, id: string, runDir: string): Promise<Sandbox> {
+export async function openSandbox(options: RunOptions, suite: Suite, id: string, runDir: string): Promise<Sandbox> {
 	const docker = options.docker ?? "docker";
 	const dockerEnv = cleanEnv();
 	for (const key of ["DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"]) {
@@ -132,13 +132,16 @@ async function openSandbox(options: RunOptions, suite: Suite, id: string, runDir
 	if (!image) throw new Error("no runner image: pass --runner-image, or install pi so its version names one");
 	const imgId = imageId(image, docker, env);
 	if (!imgId) throw new Error(`runner image ${image} is missing: build it with \`pi-evals exp image build${options.runnerImage ? ` --tag ${image}` : ""}\``);
-	const { userns, user, daemon, checkDaemon, signal } = await detectSandboxIdentity(docker, image, runDir, env);
-	const pi = safe(() => execFileSync(docker, ["image", "inspect", "-f", '{{index .Config.Labels "pi-evals.pi-version"}}', image], { encoding: "utf8", env, stdio: ["ignore", "pipe", "ignore"] }).trim());
+	// The tag is resolved once: identity, the self-check and every container of the run use this ID, so a tag rebuilt or
+	// moved meanwhile never puts an unchecked image under a trial. The tag is kept for display only.
+	const ref = imgId;
+	const { userns, user, daemon, checkDaemon, signal } = await detectSandboxIdentity(docker, ref, runDir, env);
+	const pi = safe(() => execFileSync(docker, ["image", "inspect", "-f", '{{index .Config.Labels "pi-evals.pi-version"}}', ref], { encoding: "utf8", env, stdio: ["ignore", "pipe", "ignore"] }).trim());
 	// A dispatch suite runs only in an image whose Herdr starts headless and gives a child pane no network.
 	let dispatch: NonNullable<Extract<RunMeta["isolation"], { mode: "container" }>["dispatch"]> | undefined;
 	if (suite.dispatch) {
 		try {
-			const ok = await dispatchSelfCheck({ docker, image, user, env, runId: id, checkDaemon });
+			const ok = await dispatchSelfCheck({ docker, image: ref, display: image, user, env, runId: id, checkDaemon });
 			dispatch = { herdr: ok.herdr, selfCheck: "passed", child: { interfaces: ok.child.interfaces, egress: ok.child.egress } };
 			options.onProgress?.({ dispatchSelfCheck: dispatch });
 		} catch (error) {
@@ -155,11 +158,11 @@ async function openSandbox(options: RunOptions, suite: Suite, id: string, runDir
 	const credentials: () => Promise<RealCredential> = creds;
 	const transport = options.transport ?? defaultTransport();
 	// A hard writable-layer size where the storage driver takes one (overlay2 on xfs with pquota); else it is polled.
-	const storageSize = (await detectStorageOpt(docker, image, env)) ? String(DEFAULT_LIMITS.layerBytes) : undefined;
+	const storageSize = (await detectStorageOpt(docker, ref, env)) ? String(DEFAULT_LIMITS.layerBytes) : undefined;
 	// Docker's own storage (the VM disk on macOS) is shared by every container. Below the floor, or unreadable, it is
 	// the run's stop signal: the run does not start, or every running runner, exec command, diff and grader is stopped
 	// and no further trial starts. Best effort: it is seen within one interval, and Docker takes its time to stop.
-	const storage = await watchDockerStorage({ docker, image, floorBytes: DEFAULT_MIN_FREE, env });
+	const storage = await watchDockerStorage({ docker, image: ref, floorBytes: DEFAULT_MIN_FREE, env });
 	const stop = AbortSignal.any([storage.signal, signal]);
 	const refused = storage.reason();
 	if (refused) {
@@ -188,11 +191,11 @@ async function openSandbox(options: RunOptions, suite: Suite, id: string, runDir
 		if (sockDir) sockets = { kind: "dir", path: sockDir };
 		else {
 			const port = (e: { kind: string; port?: number }) => e.port as number;
-			relay = await startRelay({ runId: id, image, modelPort: port(proxy.endpoint), execPort: port(broker.endpoint), docker, env });
+			relay = await startRelay({ runId: id, image: ref, modelPort: port(proxy.endpoint), execPort: port(broker.endpoint), docker, env });
 			sockets = { kind: "volume", name: relay.volume };
 		}
 		return {
-			trial: { runId: id, image, user, env, checkDaemon, proxy, broker, sockets, docker, budget: new DiskBudget(options.runDiskBytes ?? DEFAULT_RUN_BUDGET), storageSize, minFreeBytes: DEFAULT_MIN_FREE, stop },
+			trial: { runId: id, image: ref, user, env, checkDaemon, proxy, broker, sockets, docker, budget: new DiskBudget(options.runDiskBytes ?? DEFAULT_RUN_BUDGET), storageSize, minFreeBytes: DEFAULT_MIN_FREE, stop },
 			isolation: { mode: "container", rev: ISOLATION_REV, image, imageId: imgId, transport, userns, daemon, layer: storageSize ? "storage-opt" : "polled", ...(dispatch ? { dispatch } : {}) },
 			...(pi ? { pi } : {}),
 			close,

@@ -153,11 +153,12 @@ const label = async (docker: string, image: string, key: string, env?: NodeJS.Pr
  * Run the self-check; resolves with the in-container Herdr version and the child pane's probe, or throws with the
  * reason. For `0:0` the container is created, the daemon checked again, and only then started.
  */
-export async function dispatchSelfCheck(o: { docker?: string; image: string; user: string; env?: NodeJS.ProcessEnv; runId: string; checkDaemon: CheckDaemon; timeoutMs?: number; confirmMs?: number }): Promise<{ herdr: string; child: ChildProbe }> {
+export async function dispatchSelfCheck(o: { docker?: string; image: string; display?: string; user: string; env?: NodeJS.ProcessEnv; runId: string; checkDaemon: CheckDaemon; timeoutMs?: number; confirmMs?: number }): Promise<{ herdr: string; child: ChildProbe }> {
 	const docker = o.docker ?? "docker";
-	const failed = (why: string) => new Error(`the runner image ${o.image} failed the Herdr self-check${why.startsWith("(") ? " " : ": "}${why}`);
+	const shown = o.display && o.display !== o.image ? `${o.display} (${o.image})` : o.image;
+	const failed = (why: string) => new Error(`the runner image ${shown} failed the Herdr self-check${why.startsWith("(") ? " " : ": "}${why}`);
 	const version = await label(docker, o.image, HERDR_LABEL, o.env);
-	if (!version) throw new Error(`the runner image ${o.image} has no Herdr (no ${HERDR_LABEL} label): build a current one with \`pi-evals exp image build\``);
+	if (!version) throw new Error(`the runner image ${shown} has no Herdr (no ${HERDR_LABEL} label): build a current one with \`pi-evals exp image build\``);
 	const name = `pi-evals-selfcheck-${o.runId.replace(/[^A-Za-z0-9_.-]/g, "_").slice(-40)}-${Math.random().toString(36).slice(2, 8)}`;
 	let args = selfCheckDockerArgs({ name, image: o.image, user: o.user, runId: o.runId });
 	const opts = { env: o.env, timeoutMs: o.timeoutMs ?? 120_000 };

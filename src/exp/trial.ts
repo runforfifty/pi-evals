@@ -168,7 +168,7 @@ export interface TrialSandbox {
 	/** Fixed Docker endpoint and a pre-launch check shared by every trial in the run. */
 	env: Readonly<NodeJS.ProcessEnv>;
 	checkDaemon(): Promise<string | undefined>;
-	/** The runner image the trial container runs. */
+	/** The runner image the trial container runs: its resolved ID (`sha256:…`), never a tag. */
 	image: string;
 	proxy: ModelProxy;
 	broker: ExecBroker;

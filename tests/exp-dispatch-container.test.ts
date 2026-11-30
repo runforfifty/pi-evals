@@ -8,7 +8,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { join } from "node:path";
 import { after, test } from "node:test";
 
-import { sandboxRefusal } from "../src/exp/run.ts";
+import { openSandbox, sandboxRefusal } from "../src/exp/run.ts";
+import { dummyAccessToken, dummyAuthJson } from "../src/exp/sandbox/model-proxy.ts";
 import { IN, imageId, MODEL_PORT, runnerImageTag, trialDockerArgs, type TrialContainer } from "../src/exp/sandbox/container.ts";
 import { DISPATCH_REPORT_PREFIX, dispatchPreflight, dispatchReport, dispatchSelfCheck, expDispatchSha, HERDR_LABEL, type SelfCheckReport, selfCheckDockerArgs, selfCheckRefusal } from "../src/exp/sandbox/dispatch-check.ts";
 import { buildFixture } from "../src/exp/fixture.ts";
@@ -332,4 +333,33 @@ test("real Docker: the runner image's Herdr starts headless and its child pane h
 	assert.match(r.herdr, /^herdr \d/);
 	assert.deepEqual(r.child.interfaces, ["lo"]);
 	assert.match(r.child.egress, /^blocked/);
+});
+
+test("real Docker: the sandbox resolves the runner tag once and uses its image ID for identity, self-check and trials", { skip }, async () => {
+	const s = dispatchSuite();
+	const dir = mkdtempSync(join(tempRoot, "pin-"));
+	const log = join(dir, "calls.log");
+	const real = execFileSync("sh", ["-c", "command -v docker"], { encoding: "utf8" }).trim();
+	const wrapper = join(dir, "docker");
+	writeFileSync(wrapper, `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\nexec ${JSON.stringify(real)} "$@"\n`);
+	chmodSync(wrapper, 0o755);
+	const auth = join(dir, "auth.json");
+	writeFileSync(auth, dummyAuthJson(dummyAccessToken()));
+	const runDir = mkdtempSync(join(tempRoot, "pinrun-"));
+	const sandbox = await openSandbox({ suiteDir: s.dir, arms: ["bare"], k: 1, docker: wrapper, runnerImage: image, authFile: auth }, s, "pin-test", runDir);
+	try {
+		const id = imageId(image) as string;
+		assert.match(id, /^sha256:[0-9a-f]{64}$/);
+		assert.equal(sandbox.trial.image, id, "trials run the resolved image ID, not the tag");
+		assert.deepEqual([sandbox.isolation.mode === "container" && sandbox.isolation.image, sandbox.isolation.mode === "container" && sandbox.isolation.imageId], [image, id]);
+		const calls = readFileSync(log, "utf8").split("\n").filter(Boolean);
+		const byTag = calls.filter((c) => c.split(" ").includes(image));
+		assert.deepEqual(byTag, [`image inspect -f {{.Id}} ${image}`], "the tag is resolved once and never used again");
+		const started = calls.filter((c) => /^(run|create) /.test(c));
+		assert.ok(started.length >= 3, started.join("\n"));
+		for (const c of started) assert.ok(c.includes(id), `not by ID: ${c}`);
+		assert.ok(calls.some((c) => c.startsWith("image inspect") && c.includes(HERDR_LABEL) && c.endsWith(id)), "the Herdr label is read from the ID");
+	} finally {
+		await sandbox.close();
+	}
 });
