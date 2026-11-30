@@ -7,6 +7,8 @@ import type { SessionSummary } from "../src/aggregate.ts";
 import { SessionReader } from "../src/extract/session.ts";
 import { setKnownProjects } from "../src/project.ts";
 import { joinWork, workRecords } from "../src/work/join.ts";
+import { workModel } from "../src/work/model.ts";
+import { itemsView } from "../src/work/query.ts";
 import { assistant, call, customMessage, result, type SessionSpec, sessionLines, stop, todo, user } from "./fixtures.ts";
 
 const HOME = "/home/tester";
@@ -74,6 +76,87 @@ function mainSession(extra: (s: number) => Record<string, unknown>[] = () => [])
 }
 
 const join_ = (summaries: SessionSummary[], dir: string) => joinWork({ summaries, changes: [], sbDir: dir, repos: [], now: new Date(t(5000)) });
+const moveSession = (id: string, entries: Record<string, unknown>[]) => summarize(`/s/--m--/${id}.jsonl`, { id, cwd: `${HOME}/projects/demo-repo`, start: START, entries: () => entries });
+const receipt = (at: number, tasks: Record<string, unknown>[], receivedMoves: string[]) => {
+	const snapshot = todo(t(at), tasks);
+	return { ...snapshot, data: { ...snapshot.data, receivedMoves } };
+};
+const moved = (from: string, to: string, at: number, status = "in_progress") => ({ moveId: `11111111-1111-4111-8111-${String(at).padStart(12, "0")}`, from, to, at: t(at), status });
+
+for (const uid of ["t_aaaaaaaaaa", undefined]) test(`a move joins by ${uid ? "uid" : "legacy origin.id"} across renumbering and preserves the receiver's state`, () => {
+	const marker = moved(MAIN, B, 10);
+	const source = moveSession(MAIN, [todo(t(1), [task(2, "Original", "in_progress", { uid })]), assistant(t(5), [], 2), todo(t(10), [task(2, "Original", "deleted", { uid, moved: marker })]), stop(t(60))]);
+	const receive = (status: string) => task(9, "Received", status, { uid, origin: { session: MAIN, id: 2 } });
+	const entries = [receipt(11, [receive("in_progress")], [marker.moveId]), assistant(t(12), [], 1)];
+	for (const complete of [false, true]) {
+		const target = moveSession(B, complete ? [...entries, receipt(15, [receive("completed")], [marker.moveId])] : entries);
+		const file = join_([{ ...target, project: "target" }, { ...source, project: "source" }], sbDir({}));
+		assert.equal(file.items.length, 1);
+		const [it] = file.items;
+		assert.equal(it.key, uid ?? `${MAIN}#2`);
+		assert.equal(it.session, B);
+		assert.equal(it.status, complete ? "completed" : "in_progress");
+		assert.equal(it.mainCost, 3);
+		assert.deepEqual(new Set(it.sessions), new Set([MAIN, B]));
+		const m = workModel(file, {})!;
+		assert.deepEqual([m.completed, m.inProgress, m.deleted, m.handoffs, m.orphanedMoves], [Number(complete), Number(!complete), 0, 1, 0]);
+		const from = workModel(file, { project: "source" })!, to = workModel(file, { project: "target" })!;
+		assert.deepEqual([from.handoffs, from.deleted, from.completed, to.handoffs, to.completed], [1, 0, 0, 0, Number(complete)]);
+	}
+});
+
+test("a move without its designated receiver is an orphan, not a deletion", () => {
+	const marker = moved(MAIN, B, 10, "pending");
+	const source = moveSession(MAIN, [todo(t(1), [task(1, "Moved", "pending"), task(2, "Dropped", "pending")]), todo(t(10), [task(1, "Moved", "deleted", { moved: marker }), task(2, "Dropped", "deleted")])]);
+	const target = moveSession(B, [todo(t(11), [task(1, "Local task", "pending")])]);
+	const file = join_([source, target], sbDir({}));
+	const model = workModel(file, {})!;
+	assert.deepEqual([model.completed, model.pending, model.deleted, model.orphanedMoves], [0, 1, 1, 1]);
+	assert.match(itemsView(model).join("\n"), /orphaned moves?\s+1/i);
+	assert.equal(workModel(file, { since: "2026-11-26" })!.orphanedMoves, 0);
+});
+
+for (const reversed of [false, true]) test(`legacy moves distinguish reused source ids (reverse receipt order: ${reversed})`, () => {
+	const first = moved(MAIN, B, 2, "pending"), second = moved(MAIN, B, 5, "pending");
+	const row = (title: string, status: string, marker?: typeof first) => task(1, title, status, { moved: marker });
+	const src = moveSession(MAIN, [todo(t(1), [row("First", "pending")]), todo(t(2), [row("First", "deleted", first)]), todo(t(3), []), todo(t(4), [row("Second", "pending")]), todo(t(5), [row("Second", "deleted", second)])]);
+	const incoming = (id: number, title: string, status: string) => task(id, title, status, { origin: { session: MAIN, id: 1 } });
+	const [a, b] = reversed ? [second, first] : [first, second];
+	const [titleA, titleB] = reversed ? ["Second", "First"] : ["First", "Second"];
+	const dst = moveSession(B, [receipt(6, [incoming(1, titleA, "pending")], [a.moveId]), receipt(7, [incoming(1, titleA, "completed"), incoming(2, titleB, "pending")], [a.moveId, b.moveId])]);
+	const items = join_([dst, src], sbDir({})).items;
+	assert.deepEqual(items.map(i => [i.key, i.title, i.status]), [[`${MAIN}#1`, "First", reversed ? "pending" : "completed"], [`${MAIN}#1.2`, "Second", reversed ? "completed" : "pending"]]);
+});
+
+test("a second legacy move continues the original item even if the intermediate session is read last", () => {
+	const initial = moveSession(MAIN, [todo(t(1), [task(1, "Start", "deleted", { moved: moved(MAIN, B, 1) })])]);
+	const middle = moveSession(B, [todo(t(2), [task(9, "Middle", "pending", { origin: { session: MAIN, id: 1 } })]), todo(t(3), [task(9, "Middle", "deleted", { origin: { session: MAIN, id: 1 }, moved: moved(B, C, 3) })])]);
+	const finish = moveSession(C, [todo(t(4), [task(4, "Finish", "in_progress", { origin: { session: B, id: 9 } })]), todo(t(5), [task(4, "Finish", "completed", { origin: { session: B, id: 9 } })])]);
+	const file = join_([finish, initial, middle], sbDir({}));
+	assert.deepEqual(file.items.map(i => [i.key, i.session, i.status]), [[`${MAIN}#1`, C, "completed"]]);
+	const model = workModel(file, {})!;
+	assert.deepEqual([model.handoffs, model.orphanedMoves, model.deleted, model.completed], [2, 0, 0, 1]);
+});
+
+test("moving a task already finished in the source does not transfer its completion credit", () => {
+	const marker = moved(MAIN, B, 3, "completed");
+	const initial = moveSession(MAIN, [todo(t(1), [task(1, "A", "in_progress")]), todo(t(2), [task(1, "A", "completed")]), todo(t(3), [task(1, "A", "deleted", { moved: marker })])]);
+	const target = moveSession(B, [todo(t(4), [task(7, "A", "completed", { origin: { session: MAIN, id: 1 } })])]);
+	const file = join_([initial, target], sbDir({}));
+	assert.deepEqual(file.items.map(i => [i.session, i.close, i.status]), [[MAIN, t(2), "completed"]]);
+	assert.equal(workModel(file, {})!.handoffs, 1);
+});
+
+test("an imported copy of the tombstone itself is not a receipt", () => {
+	const marker = moved(MAIN, B, 3);
+	const tombstone = task(1, "A", "deleted", { uid: "t_aaaaaaaaaa", moved: marker });
+	const src = moveSession(MAIN, [todo(t(3), [tombstone])]);
+	const copy = moveSession(B, [todo(t(4), [{ ...tombstone, origin: { session: MAIN } }])]);
+	const file = join_([src, copy], sbDir({}));
+	const m = workModel(file, {})!;
+	assert.deepEqual([m.handoffs, m.orphanedMoves, m.deleted], [0, 1, 0]);
+});
+
 const byTitle = (file: ReturnType<typeof join_>) => Object.fromEntries(file.items.map((i) => [i.title, i]));
 
 test("without producer fields: children join by owner name and reviewer prefix, close kinds come from thread, car and evidence", () => {

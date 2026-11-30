@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SessionReader } from "../src/extract/session.ts";
 import { setKnownProjects } from "../src/project.ts";
-import { titleOf } from "../src/work/track.ts";
+import { liveItemKey, titleOf } from "../src/work/track.ts";
 import { assistant, customMessage, type SessionSpec, sessionLines, stop, todo, user } from "./fixtures.ts";
 
 const HOME = "/home/tester";
@@ -163,6 +163,12 @@ test("a task first seen already done was carried in (list switch, import), not c
 	assert.equal(items[`${SID}#4`].carried, undefined, "created done later in the session: closed here");
 	assert.equal(items[`${SID}#7`].carried, true, "imported into an empty list already completed");
 	assert.equal(items[`${SID}#8`].carried, undefined);
+});
+
+test("a live label and the extracted item use the same source id after append renumbers a legacy task", () => {
+	const imported = task(9, "in_progress", { origin: { session: "source", id: 3 } });
+	assert.equal(liveItemKey([imported], SID), "source#3");
+	assert.equal(work({ entries: t => [todo(t(1), [imported])] }).items[0].key, "source#3");
 });
 
 test("a uid or origin that is not name-shaped is not a key", () => {

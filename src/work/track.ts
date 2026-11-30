@@ -14,12 +14,14 @@ export { titleOf };
 type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj => (v && typeof v === "object" ? (v as Obj) : {});
 const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+// Invalid names must not collide on the shared key "redacted".
+const named = (v: unknown) => (typeof v === "string" && v && safeName(v) === v ? v : undefined);
 
 /** A main idle this long or longer is a stall. */
 export const STALL_MS = 120_000;
 
 export type StallKind = "human" | "peer" | "child" | "timer" | "ci" | "device";
-export type ItemStatus = "pending" | "in_progress" | "completed" | "deleted";
+export type ItemStatus = "pending" | "in_progress" | "completed" | "deleted" | "handoff";
 
 export interface Gap {
 	/** ISO start (the main's turn ended, or a blocking question was asked) and end (what woke it). */
@@ -40,6 +42,12 @@ export interface ItemRaw {
 	uid?: string;
 	/** Session the task was imported from (todo `origin.session`). */
 	origin?: string;
+	/** Source-local id before import append renumbered this task. */
+	originId?: number;
+	/** First snapshot recording this session's move, even when the task was already completed. */
+	handoff?: { to: string; at: string; moveId?: string };
+	/** Receipt added in the snapshot that imported this row, when observable. */
+	receivedMove?: string;
 	/**
 	 * Already completed or deleted when this session first saw it: in the branch's first snapshot (a list carried over
 	 * from another tool or session), imported into an empty list, or with an `origin`. It was not closed here.
@@ -96,6 +104,8 @@ interface TaskLite {
 	owner?: string;
 	uid?: string;
 	origin?: string;
+	originId?: number;
+	move?: { from: string; to: string; completed: boolean; moveId?: string };
 	evidence: number;
 	shas: string[];
 	refs: string[];
@@ -107,6 +117,8 @@ interface Snapshot {
 	ts: string;
 	pred: number;
 	tasks: TaskLite[];
+	receiptCount: number;
+	receipt?: string;
 }
 
 const CHILD_REF = /^child:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -124,10 +136,11 @@ function liteOf(raw: unknown): TaskLite | undefined {
 	}
 	// Only a `child:<subagent id>` ref is kept: it joins the child to the item. A tool call id needs no storing.
 	const refs = evidence.map((e) => str(e.ref)).filter((r): r is string => !!r && CHILD_REF.test(r));
-	// A uid or origin that is not name-shaped would become the shared key "redacted": drop it instead.
-	const named = (v: unknown) => (typeof v === "string" && v && safeName(v) === v ? v : undefined);
 	const uid = named(t.uid);
 	const origin = named(obj(t.origin).session);
+	const originId = obj(t.origin).id;
+	const moved = obj(t.moved);
+	const from = named(moved.from), to = named(moved.to);
 	return {
 		id: t.id,
 		status,
@@ -135,6 +148,8 @@ function liteOf(raw: unknown): TaskLite | undefined {
 		owner: str(t.owner) ? safeName(t.owner) : undefined,
 		uid,
 		origin,
+		originId: typeof originId === "number" && Number.isSafeInteger(originId) && originId > 0 ? originId : undefined,
+		move: status === "deleted" && from && to ? { from, to, completed: moved.status === "completed", moveId: named(moved.moveId) } : undefined,
 		evidence: evidence.length,
 		shas,
 		refs,
@@ -143,7 +158,7 @@ function liteOf(raw: unknown): TaskLite | undefined {
 }
 
 /** A task's own key: its uid, else `<origin session>#<id>` for a task handed over from another session. */
-const ownKey = (task: TaskLite) => task.uid ?? (task.origin ? `${task.origin}#${task.id}` : undefined);
+const ownKey = (task: TaskLite) => task.uid ?? (task.origin ? `${task.origin}#${task.originId ?? task.id}` : undefined);
 
 /** The key of the task in progress in a live todo list, as the back-fill keys it on the session's main branch. */
 export function liveItemKey(tasks: readonly unknown[], session: string): string | undefined {
@@ -222,7 +237,10 @@ export class WorkTracker {
 			const data = obj(entry.data);
 			if (Array.isArray(data.tasks)) {
 				const tasks = data.tasks.map(liteOf).filter((t): t is TaskLite => !!t);
-				this.snaps.push({ entry: id ?? String(this.snaps.length), ts, pred: inherited, tasks });
+				// Ledger appends one receipt per batch, in the same snapshot that adds the tasks.
+				const receipts = Array.isArray(data.receivedMoves) ? data.receivedMoves : [];
+				const receipt = receipts.length === (this.snaps[inherited]?.receiptCount ?? 0) + 1 ? named(receipts.at(-1)) : undefined;
+				this.snaps.push({ entry: id ?? String(this.snaps.length), ts, pred: inherited, tasks, receiptCount: receipts.length, receipt });
 				if (id) this.todoAt.set(id, this.snaps.length - 1);
 				return;
 			}
@@ -324,7 +342,11 @@ export class WorkTracker {
 				const seen = new Set<number>();
 				const fresh = prevSize <= 0;
 				prevSize = snap.tasks.length;
-				for (const task of snap.tasks) {
+				for (const row of snap.tasks) {
+					// Importing a whole snapshot can copy a tombstone; only the named source made the move.
+					const move = row.move;
+					if (move && move.from !== session) continue;
+					const task: TaskLite = move ? { ...row, status: move.completed ? "completed" : "handoff" } : row;
 					seen.add(task.id);
 					let cur = live.get(task.id);
 					if (!cur) {
@@ -338,7 +360,10 @@ export class WorkTracker {
 							order.push(cur.item);
 						}
 					}
-					if (cur.item) this.step(cur.item, task, snap.ts);
+					if (cur.item) {
+						if (move) cur.item.handoff ??= { to: move.to, at: snap.ts, moveId: move.moveId };
+						this.step(cur.item, task, snap.ts);
+					}
 				}
 				for (const [id, cur] of live) {
 					if (seen.has(id)) continue;
@@ -369,6 +394,8 @@ export class WorkTracker {
 			owner: task.owner,
 			uid: task.uid,
 			origin: task.origin,
+			originId: task.originId,
+			receivedMove: task.originId ? snap.receipt : undefined,
 			level: nested ? "nested" : "top",
 			status: "pending",
 			created: snap.ts,
@@ -396,7 +423,7 @@ export class WorkTracker {
 			const open = item.active.at(-1);
 			if (open && open[1] === null) open[1] = ts;
 		}
-		if (task.status === "completed" || task.status === "deleted") item.close = ts;
+		if (task.status === "completed" || task.status === "deleted" || task.status === "handoff") item.close = ts;
 		else if (task.status === "pending") item.close = undefined;
 	}
 }

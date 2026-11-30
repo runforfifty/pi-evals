@@ -18,7 +18,7 @@ export function itemsView(w: WorkModel | null): string[] {
 	const stalls = Object.entries(w.stallMs).filter(([, v]) => v).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${mins(v / 60_000)}`).join(", ");
 	const out = [
 		"item = one todo task, in_progress to completed/deleted (main sessions)",
-		`finished ${w.completed} (handed to subagents ${w.delegated}), in progress ${w.inProgress}, not started ${w.pending}, deleted ${w.deleted}`,
+		`finished ${w.completed} (handed to subagents ${w.delegated}), in progress ${w.inProgress}, not started ${w.pending}, deleted ${w.deleted}, handoffs ${w.handoffs}, orphaned moves ${w.orphanedMoves}`,
 		`finished cost ${usd(w.cost.main + w.cost.child)} = subagents ${usd(w.cost.child)} exact + main ${usd(w.cost.main)} estimated (even split among items open at once; ${usd(w.cost.unattributed)} outside any item)`,
 		`median item ${usd(w.cost.median)}, ${w.cost.medianMinutes ?? "n/a"} min in progress`,
 		`closed by: ${kinds || "none"}`,

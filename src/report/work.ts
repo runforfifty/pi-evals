@@ -63,7 +63,7 @@ export function workSection(m: ReportModel, lang: Lang, cards: { attribution: st
 			"一項工作就是待辦清單上的一列：從它被切到「進行中」開始，到標成完成或刪除為止。開始前排隊的時間不算。",
 		)
 	}</p><div class="tiles">${
-		tile(L("Items", "件數"), num(w.completed), L(`finished; ${num(w.inProgress)} in progress, ${num(w.pending)} not started, ${num(w.deleted)} deleted`, `件完成；進行中 ${num(w.inProgress)}、還沒開始 ${num(w.pending)}、刪掉 ${num(w.deleted)}`))
+		tile(L("Items", "件數"), num(w.completed), L(`finished; ${num(w.inProgress)} in progress, ${num(w.pending)} not started, ${num(w.deleted)} deleted, ${num(w.handoffs)} handed off, ${num(w.orphanedMoves)} orphaned moves`, `件完成；進行中 ${num(w.inProgress)}、還沒開始 ${num(w.pending)}、刪掉 ${num(w.deleted)}；已移交 ${num(w.handoffs)}、未接手 ${num(w.orphanedMoves)}`))
 	}${
 		tile(L("Cost of finished items", "完成工作的總花費"), usd(w.cost.main + w.cost.child), L(`subagents ${usd(w.cost.child)} (exact) + main ${usd(w.cost.main)} (estimated)`, `子代理 ${usd(w.cost.child)}（精確）＋主代理 ${usd(w.cost.main)}（估算）`))
 	}${

@@ -99,7 +99,8 @@ export function workModel(file: ItemsFile | undefined, filter: Filter) {
 	const since = filter.since ?? "";
 	const until = filter.until ?? "9999";
 	const top = file.items.filter((it) => it.level === "top" && (!filter.project || it.project === filter.project));
-	const ended = top.filter((it) => (it.status === "completed" || it.status === "deleted") && day(it.close) >= since && day(it.close) <= until);
+	const moves = (file.moves ?? []).filter(move => move.level === "top" && (!filter.project || move.project === filter.project) && day(move.at) >= since && day(move.at) <= until);
+	const ended = top.filter((it) => (it.status === "completed" || it.status === "deleted" || it.status === "handoff") && day(it.close) >= since && day(it.close) <= until);
 	const open = top.filter((it) => (it.status === "in_progress" || it.status === "pending") && day(it.lastActivity) >= since && day(it.created) <= until);
 	const done = ended.filter((it) => it.status === "completed");
 	const all = [...ended, ...open];
@@ -119,7 +120,9 @@ export function workModel(file: ItemsFile | undefined, filter: Filter) {
 		built: file.built,
 		n: all.length,
 		completed: done.length,
-		deleted: ended.length - done.length,
+		deleted: ended.filter(it => it.status === "deleted").length,
+		handoffs: moves.filter(move => move.received).length,
+		orphanedMoves: moves.filter(move => !move.received).length,
 		inProgress: open.filter((it) => it.status === "in_progress").length,
 		pending: open.filter((it) => it.status === "pending").length,
 		delegated: done.filter((it) => it.kind === "delegated").length,

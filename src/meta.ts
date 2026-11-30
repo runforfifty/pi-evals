@@ -232,6 +232,8 @@ export const CLOSE_KIND_META: Record<string, Text> = {
 	evidence: t("Done with evidence", "附證據完成"),
 	unproven: t("Marked done, no evidence", "標完成，沒附證據"),
 	deleted: t("Deleted", "刪除"),
+	handoff: t("Handed off", "已移交"),
+	orphaned_move: t("Orphaned move", "移交後未接手"),
 	open: t("Still open", "還開著"),
 };
 

@@ -10,12 +10,13 @@ import type { SessionSummary } from "../aggregate.ts";
 import { type Change, versionAt } from "../changes.ts";
 import type { Layout } from "../paths.ts";
 import { type EvalRecord, NAMES, record, spanId } from "../schema.ts";
+import { linkMoves, type MoveRecord } from "./moves.ts";
 import { type Car, type LedgerEvent, readCars, readLedger, readThreads, type Thread } from "./sb.ts";
 import type { Gap, ItemRaw, SessionWork, StallKind } from "./track.ts";
 
 export const ANCHORLOOP = ["pi-anchorloop", "pi-aaaav", "aaaav"];
-export type CloseKind = "review_done" | "landed" | "wrap" | "evidence" | "unproven" | "deleted" | "open";
-export const CLOSE_KINDS: CloseKind[] = ["review_done", "landed", "wrap", "evidence", "unproven", "deleted", "open"];
+export type CloseKind = "review_done" | "landed" | "wrap" | "evidence" | "unproven" | "deleted" | "handoff" | "orphaned_move" | "open";
+export const CLOSE_KINDS: CloseKind[] = ["review_done", "landed", "wrap", "evidence", "unproven", "deleted", "handoff", "orphaned_move", "open"];
 export const STALL_KINDS: StallKind[] = ["human", "peer", "child", "timer", "ci", "device"];
 
 export interface Stall {
@@ -70,6 +71,8 @@ export interface ItemsFile {
 	v: 1;
 	built: string;
 	items: WorkItem[];
+	/** Source-side transfers, separate from the final state of the item. Absent in older indexes. */
+	moves?: MoveRecord[];
 	/** Main cost outside every item window, per session (for the attribution card). */
 	sessions: { id: string; project: string; last: string; unattributed: number }[];
 }
@@ -213,6 +216,9 @@ function childrenOf(s: SessionSummary, parentOf: Map<string, string>, byLogical:
 export function joinWork(options: { summaries: SessionSummary[]; changes: Change[]; sbDir: string; repos: string[]; lines?: Lines; now: Date }): ItemsFile {
 	const { summaries, changes } = options;
 	const withWork = summaries.filter((s) => s.work?.items.length);
+	const links = linkMoves(withWork);
+	// If an open task left the source, a terminal state first observed at the receiver belongs to the receiver.
+	const carried = (it: ItemRaw) => it.carried && links.previous.get(it)?.status !== "handoff";
 	const parentOf = new Map<string, string>();
 	const byLogical = new Map<string, SessionSummary>();
 	for (const s of summaries) for (const sp of s.spawned) parentOf.set(sp.id, s.sessionId);
@@ -231,7 +237,7 @@ export function joinWork(options: { summaries: SessionSummary[]; changes: Change
 		const end = work.lastActivity;
 		sessions.push({ id: s.sessionId, project: s.project, last: end, unattributed: work.unattributed });
 		// A task carried in already done is no item here, so it must not win a thread or a child either.
-		const top = work.items.filter((it) => it.level === "top" && !it.carried);
+		const top = work.items.filter((it) => it.level === "top" && !carried(it));
 		const children = childrenOf(s, parentOf, byLogical);
 		const sessionThreads = threads.get(s.sessionId) ?? [];
 		const pairs = new Map(work.pairs.map((p) => [p.thread, p]));
@@ -311,12 +317,15 @@ export function joinWork(options: { summaries: SessionSummary[]; changes: Change
 			});
 		for (const it of work.items) {
 			// Closed before this session saw it: its close belongs to the session (or tool) that closed it.
-			if (it.carried) continue;
+			if (carried(it)) continue;
 			const kids = it.level === "top" ? childCost.get(it) : undefined;
 			const th = threadOf.get(it);
 			const activeMs = it.active.reduce((sum, [a, b]) => sum + Math.max(0, ms(b ?? end) - ms(a)), 0);
-			let closeKind: CloseKind = it.status === "deleted" ? "deleted" : it.status === "completed" ? "unproven" : "open";
+			let closeKind: CloseKind = "open";
+			if (it.status === "handoff") closeKind = links.moves.get(it)?.received ? "handoff" : "orphaned_move";
+			else if (it.status === "deleted") closeKind = "deleted";
 			let closeAt: string | undefined;
+			if (it.status === "completed") closeKind = "unproven";
 			if (it.status === "completed" && it.close) {
 				const close = ms(it.close);
 				const from = ms(it.start ?? it.created);
@@ -351,7 +360,7 @@ export function joinWork(options: { summaries: SessionSummary[]; changes: Change
 			}
 			const ownerChild = kids?.owner;
 			out.push({
-				key: it.key,
+				key: links.keyOf(it),
 				title: it.title,
 				owner: it.owner,
 				project: s.project,
@@ -384,7 +393,7 @@ export function joinWork(options: { summaries: SessionSummary[]; changes: Change
 		}
 	}
 	options.lines?.save();
-	return { v: 1, built: options.now.toISOString(), items: mergeByKey(out), sessions };
+	return { v: 1, built: options.now.toISOString(), items: mergeByKey(out), moves: [...links.moves.values()], sessions };
 }
 
 /** One item per key: a uid or an import carries the same item into another session. */
@@ -400,7 +409,8 @@ function mergeByKey(items: WorkItem[]): WorkItem[] {
 		group.sort((a, b) => a.lastActivity.localeCompare(b.lastActivity));
 		// The close, its kind, signal and thread come from the copy that closed the item, not from the newest copy.
 		const closing = group.filter((g) => g.status === "completed" || g.status === "deleted").sort((a, b) => (a.close ?? "").localeCompare(b.close ?? "")).at(-1);
-		const newest = group.at(-1)!;
+		// The source can keep working on other tasks after the transfer; its journal end is not this item's state.
+		const newest = group.findLast(g => g.status !== "handoff") ?? [...group].sort((a, b) => (a.close ?? "").localeCompare(b.close ?? "")).at(-1)!;
 		const reopened = closing && newest.status === "in_progress" && (newest.start ?? "") > (closing.close ?? "");
 		const last = closing && !reopened ? closing : newest;
 		const starts = group.map((g) => g.start).filter((x): x is string => !!x).sort();

@@ -5,7 +5,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { loadCheckpoint, saveCheckpoint } from "../src/extract/run.ts";
+import { EXTRACTOR_VERSION, loadCheckpoint, saveCheckpoint } from "../src/extract/run.ts";
 import { runExtract } from "../src/ops.ts";
 import { layout } from "../src/paths.ts";
 import { assistant, call, result, richSession, SECRET, SECRET_TOKEN, type SessionSpec, todo, user, writeAgentDir } from "./fixtures.ts";
@@ -70,7 +70,7 @@ test("freshness: extract time, version and summaries per extractor version; exit
 	const ok = invoke("freshness", []);
 	assert.equal(ok.status, 0, ok.out);
 	assert.match(ok.out, /last extract 20\d\d-/);
-	assert.match(ok.out, /extractor 6: 4 summaries/);
+	assert.match(ok.out, new RegExp(`extractor ${EXTRACTOR_VERSION}: 4 summaries`));
 	const lay = layout(state);
 	const cp = loadCheckpoint(lay.checkpoint);
 	const first = Object.values(cp.files)[0];
