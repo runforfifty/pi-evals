@@ -69,7 +69,7 @@ export function show(meta: RunMeta, summary: Summary, records: TrialRecord[], ag
 			const d = r.dispatch;
 			if (!d) continue;
 			const total = r.totalEfficiency ?? r.efficiency;
-			out.push(`  ${r.task}/${r.arm}/${r.n}: ${r.outcome ? "pass" : "fail"}${r.valid ? "" : " (invalid)"}${r.timedOut ? " timed out" : ""} · ${r.children?.length ?? 0} child(ren), ${d.launches} launched, ${d.results} result(s), ${d.blocked} blocked · cost $${total.cost.toFixed(2)} (children $${(r.childEfficiency?.cost ?? 0).toFixed(2)}) · waited ${(d.waitedMs / 1000).toFixed(0)} s · leftover ${d.leftover}, alive after ${d.aliveAfter}, workspace ${d.workspaceClosed ? "closed" : "NOT closed"}`);
+			out.push(`  ${r.task}/${r.arm}/${r.n}: ${r.outcome ? "pass" : "fail"}${r.valid ? "" : " (invalid)"}${r.timedOut ? " timed out" : ""} · ${r.children?.length ?? 0} child(ren), ${d.launches} launched, ${d.results} result(s), ${d.blocked} blocked · cost $${total.cost.toFixed(2)} (children $${(r.childEfficiency?.cost ?? 0).toFixed(2)}) · waited ${(d.waitedMs / 1000).toFixed(0)} s · leftover ${d.leftover ?? "not measured"}, alive after ${d.aliveAfter ?? "not measured"}, workspace ${d.workspaceClosed ? "closed" : "NOT closed"}`);
 		}
 	}
 	const invalid = records.filter((r) => !r.valid);

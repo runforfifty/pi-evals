@@ -68,11 +68,13 @@ export interface DispatchRaw {
 	waitedMs: number;
 	probes: number;
 	workspaceClosed: boolean;
-	/** Processes of this trial still running after the main ended and its workspace closed (killed by the sweep). */
-	leftover: number;
-	/** Processes of this trial alive after the sweep: should be 0. */
-	aliveAfter: number;
+	/** Processes of this trial still running after the main ended and its workspace closed (killed by the sweep); null: not measured. */
+	leftover: number | null;
+	/** Processes of this trial alive after the sweep: should be 0; null: not measured (a runner Docker did not confirm gone). */
+	aliveAfter: number | null;
 	error?: string;
+	/** Why the teardown was not measured (no report from the dispatch entry): the trial is invalid. */
+	unmeasured?: string;
 }
 
 /** What a session actually loaded, stamped by exp-dispatch.ts before its first run. */
@@ -105,8 +107,9 @@ export interface DispatchRecord {
 	results: number;
 	maxConcurrentSeen: number;
 	waitedMs: number;
-	leftover: number;
-	aliveAfter: number;
+	/** null: not measured, never 0. */
+	leftover: number | null;
+	aliveAfter: number | null;
 	workspaceClosed: boolean;
 	/** `subagent` and `subagent_resume` calls the main made. */
 	calls: number;
@@ -663,8 +666,8 @@ function gradeTrialFiles(spec: { suite: Suite; task: Task; arm: string; n: numbe
 				results: stats.results ?? 0,
 				maxConcurrentSeen: stats.maxConcurrentSeen ?? 0,
 				waitedMs: d?.waitedMs ?? 0,
-				leftover: d?.leftover ?? 0,
-				aliveAfter: d?.aliveAfter ?? 0,
+				leftover: d ? d.leftover : null,
+				aliveAfter: d ? d.aliveAfter : null,
 				workspaceClosed: d?.workspaceClosed ?? false,
 				calls: graded.calls,
 				childSessions: graded.check,
@@ -673,7 +676,7 @@ function gradeTrialFiles(spec: { suite: Suite; task: Task; arm: string; n: numbe
 		};
 	}
 	const leak = g.leak ?? childLeak;
-	const invalid = raw.sandbox?.error ? `sandbox: ${raw.sandbox.error}` : unreadable ? unreadable : quota ? "quota" : !session ? "no_session" : eff.turns === 0 ? "no_turn" : leak ? `leak: ${leak}` : childEvidence ? `child_evidence: ${childEvidence}` : anomaly ? `dispatch_anomaly: ${anomaly}` : mismatch ? `arm_mismatch: ${mismatch}` : raw.dispatch?.error ? `rpc: ${raw.dispatch.error}` : undefined;
+	const invalid = raw.sandbox?.error ? `sandbox: ${raw.sandbox.error}` : unreadable ? unreadable : quota ? "quota" : !session ? "no_session" : eff.turns === 0 ? "no_turn" : leak ? `leak: ${leak}` : childEvidence ? `child_evidence: ${childEvidence}` : anomaly ? `dispatch_anomaly: ${anomaly}` : mismatch ? `arm_mismatch: ${mismatch}` : raw.dispatch?.error ? `rpc: ${raw.dispatch.error}` : raw.dispatch?.unmeasured ? `dispatch_unmeasured: ${raw.dispatch.unmeasured}` : undefined;
 	const record: TrialRecord = {
 		task: task.id,
 		kind: task.kind,
@@ -836,8 +839,11 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 		if (suite.dispatch) {
 			const rep = rpc ? dispatchReport(rpc.stderrTail) : undefined;
 			const entryError = rep && !rep.ok ? `herdr ${rep.step ?? "start"}: ${rep.error ?? "failed"}` : undefined;
-			// A runner Docker did not confirm gone counts as still alive.
-			dispatch = { waitedMs: rpc?.waitedMs ?? 0, probes: rpc?.probes ?? 0, workspaceClosed: rep?.workspaceClosed === true, leftover: rep?.leftover ?? 0, aliveAfter: stopped ? 0 : 1, ...(entryError ?? rpc?.error ? { error: entryError ?? rpc?.error } : {}) };
+			// Measured only from the entry's report; without one the teardown is unknown, not clean. Nothing is alive
+			// once Docker confirmed the container gone; otherwise that is unknown too.
+			const leftover = rep?.ok && typeof rep.leftover === "number" && Number.isInteger(rep.leftover) && rep.leftover >= 0 ? rep.leftover : null;
+			const unmeasured = rpc && !entryError && leftover === null ? (rep ? "the dispatch entry's teardown report has no leftover count" : "no teardown report from the dispatch entry") : undefined;
+			dispatch = { waitedMs: rpc?.waitedMs ?? 0, probes: rpc?.probes ?? 0, workspaceClosed: rep?.workspaceClosed === true, leftover, aliveAfter: stopped ? 0 : null, ...(entryError ?? rpc?.error ? { error: entryError ?? rpc?.error } : {}), ...(unmeasured ? { unmeasured } : {}) };
 		}
 		return { r, followedUp, diskOver: fin.over, dispatch, sandbox: { modelRequests: sb.proxy.requests(key), execRuns: sb.broker.runs(key), stopped, ...(error ? { error } : {}), ...(fin.over ? { disk: { growth: fin.growth } } : {}) } };
 	} finally {

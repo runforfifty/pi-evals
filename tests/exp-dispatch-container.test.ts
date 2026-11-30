@@ -14,7 +14,7 @@ import { IN, imageId, MODEL_PORT, runnerImageTag, trialDockerArgs, type TrialCon
 import { DISPATCH_REPORT_PREFIX, dispatchPreflight, dispatchReport, dispatchSelfCheck, expDispatchSha, HERDR_LABEL, type SelfCheckReport, selfCheckDockerArgs, selfCheckRefusal } from "../src/exp/sandbox/dispatch-check.ts";
 import { buildFixture } from "../src/exp/fixture.ts";
 import { loadSuite } from "../src/exp/task.ts";
-import { dispatchAgentFiles, dispatchArgs, runTrial, type TrialSandbox } from "../src/exp/trial.ts";
+import { dispatchAgentFiles, dispatchArgs, gradeTrial, runTrial, type TrialSandbox } from "../src/exp/trial.ts";
 import { fakeDocker } from "./fake-docker.ts";
 
 // Short: unix socket paths are limited to 104 bytes on macOS.
@@ -242,17 +242,17 @@ process.stdin.on("data", (c) => {
     }
   }
 });
-process.stdin.on("end", () => { process.stderr.write("${DISPATCH_REPORT_PREFIX}" + JSON.stringify({ ok: true, workspaceClosed: true, leftover: 2 }) + "\\n"); process.exit(0); });
+process.stdin.on("end", () => { if (!process.env.FAKE_NO_REPORT) process.stderr.write("${DISPATCH_REPORT_PREFIX}" + JSON.stringify({ ok: true, workspaceClosed: true, leftover: 2 }) + "\\n"); process.exit(0); });
 `;
 
-test("children: a sandboxed dispatch trial runs the main in its one container, and its children are graded", async () => {
+async function sandboxedDispatchTrial(o: { noReport?: boolean } = {}) {
 	const s = dispatchSuite();
 	const fixture = buildFixture(s, s.tasks[0]!, mkdtempSync(join(tempRoot, "fx-")));
 	const dir = mkdtempSync(join(tempRoot, "dk-"));
 	writeFileSync(join(dir, "main.cjs"), FAKE_MAIN);
 	const argvFile = join(dir, "argv.json");
 	// The runner execs the fake main (stdin and all); the diff container leaves a patch; everything else is quick.
-	const onRun = `case "$*" in *${IN.dispatch}*) FAKE_ARGV=${JSON.stringify(argvFile)} exec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(dir, "main.cjs"))} "$@";; esac
+	const onRun = `case "$*" in *${IN.dispatch}*) FAKE_ARGV=${JSON.stringify(argvFile)} ${o.noReport ? "FAKE_NO_REPORT=1 " : ""}exec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(dir, "main.cjs"))} "$@";; esac
 for x in "$@"; do case "$x" in *:/out) o="\${x%%:/out}"; : > "$o/diff.patch"; a=("$@"); printf '{"status":0,"head":"%s"}' "\${a[$(($#-2))]}" > "$o/state.json";; esac; done`;
 	const d = fakeDocker(dir, { quick: true, onRun });
 	let registered: number | undefined;
@@ -264,12 +264,18 @@ for x in "$@"; do case "$x" in *:/out) o="\${x%%:/out}"; : > "$o/diff.patch"; a=
 	} as unknown as TrialSandbox;
 	const runDir = mkdtempSync(join(tempRoot, "run-"));
 	const r = await runTrial({ tmpRoot: tempRoot, suite: s, task: s.tasks[0]!, arm: "bare", n: 1, runDir, fixture, sandbox });
+	return { s, r, d, argvFile, runDir, registered: () => registered };
+}
+
+test("children: a sandboxed dispatch trial runs the main in its one container, and its children are graded", async () => {
+	const t = await sandboxedDispatchTrial();
+	const { s, r, d, argvFile, runDir } = t;
 	const argv = JSON.parse(readFileSync(argvFile, "utf8")) as string[];
 	assert.equal(argv[argv.indexOf("--network") + 1], "none");
 	assert.ok(argv.includes("-i"));
 	assert.equal(d.calls().filter((c) => c.includes(IN.dispatch)).length, 1, "one runner container for main and children");
 	assert.equal(argv[argv.indexOf("--mode") + 1], "rpc");
-	assert.equal(registered, 400 * (1 + 5), "the model request cap covers every launch");
+	assert.equal(t.registered(), 400 * (1 + 5), "the model request cap covers every launch");
 	const trialDir = join(runDir, "trials", "t1", "bare", "1");
 	const settings = JSON.parse(readFileSync(join(trialDir, "agent", "settings.json"), "utf8"));
 	assert.ok(settings.extensions.includes(IN.expDispatch) && settings.extensions.every((e: string) => !e.startsWith(s.dir)), "container paths only");
@@ -279,6 +285,22 @@ for x in "$@"; do case "$x" in *:/out) o="\${x%%:/out}"; : > "$o/diff.patch"; a=
 	assert.deepEqual({ leftover: r.dispatch?.leftover, aliveAfter: r.dispatch?.aliveAfter, workspaceClosed: r.dispatch?.workspaceClosed, launches: r.dispatch?.launches }, { leftover: 2, aliveAfter: 0, workspaceClosed: true, launches: 1 });
 	const outcome = JSON.parse(readFileSync(join(trialDir, "outcome.json"), "utf8"));
 	assert.equal(outcome.sandbox.modelRequests, 7);
+});
+
+test("teardown: without the dispatch entry's report, leftover is not measured, never 0, and the trial is invalid", async () => {
+	const { r, runDir } = await sandboxedDispatchTrial({ noReport: true });
+	assert.equal(r.valid, false);
+	assert.match(r.invalid ?? "", /^dispatch_unmeasured: no teardown report from the dispatch entry/);
+	assert.equal(r.dispatch?.leftover, null);
+	assert.equal(r.dispatch?.aliveAfter, 0, "Docker confirmed the container gone");
+	const raw = JSON.parse(readFileSync(join(runDir, "trials", "t1", "bare", "1", "outcome.json"), "utf8"));
+	assert.equal(raw.dispatch.leftover, null);
+	// A record without dispatch evidence at all is unmeasured too.
+	const trialDir = join(runDir, "trials", "t1", "bare", "1");
+	writeFileSync(join(trialDir, "outcome.json"), JSON.stringify({ ...raw, dispatch: undefined }));
+	const regraded = gradeTrial({ suite: dispatchSuite(), task: dispatchSuite().tasks[0]!, arm: "bare", n: 1, trialDir });
+	assert.equal(regraded.dispatch?.leftover, null);
+	assert.equal(regraded.dispatch?.aliveAfter, null);
 });
 
 // --- exp check preflight ------------------------------------------------------------------------------------------
