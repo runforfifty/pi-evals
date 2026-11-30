@@ -870,7 +870,10 @@ async function runSandboxed(spec: TrialSpec, t: { box: string; workDir: string; 
 			// A container force-removed (deadline, run stop, disk cap) never ran the entry's cleanup: its leftover is
 			// unknown, which is no reason to drop a timeout. A main that ended on its own must have a report.
 			// Whatever made the runner kill the main forced the removal (onKill removes the container), the exit grace too.
-			const forcedBy = rpc?.forcedStop ?? (halt.signal.aborted ? "abort" : undefined);
+			// Once the RPC driver has a result, it alone says whether it killed the main: a stop that lands later (while
+			// Docker confirms the container gone) found the main already ended on its own. Without a run, a halt before it
+			// started is the only cause.
+			const forcedBy = rpc ? rpc.forcedStop : halt.signal.aborted ? "abort" : undefined;
 			const forced = forcedBy !== undefined;
 			const unmeasured = rpc && !forced && !entryError && leftover === null ? (rep ? "the dispatch entry's teardown report has no leftover count" : "no teardown report from the dispatch entry") : undefined;
 			dispatch = { waitedMs: rpc?.waitedMs ?? 0, probes: rpc?.probes ?? 0, workspaceClosed: rep?.workspaceClosed === true, leftover, aliveAfter: stopped ? 0 : null, teardown: forced ? "forced" : "entry", ...(forcedBy ? { forcedBy } : {}), ...(entryError ?? rpc?.error ? { error: entryError ?? rpc?.error } : {}), ...(unmeasured ? { unmeasured } : {}) };

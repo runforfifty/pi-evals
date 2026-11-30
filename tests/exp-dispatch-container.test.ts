@@ -264,7 +264,7 @@ process.stdin.on("data", (c) => {
 process.stdin.on("end", () => { if (process.env.FAKE_LINGER) { setInterval(() => {}, 1000); return; } if (!process.env.FAKE_NO_REPORT) process.stderr.write("${DISPATCH_REPORT_PREFIX}" + JSON.stringify({ ok: true, workspaceClosed: true, leftover: 2 }) + "\\n"); process.exit(0); });
 `;
 
-async function sandboxedDispatchTrial(o: { noReport?: boolean; hang?: boolean; linger?: boolean } = {}) {
+async function sandboxedDispatchTrial(o: { noReport?: boolean; hang?: boolean; linger?: boolean; abortDuringConfirm?: boolean } = {}) {
 	const s = dispatchSuite();
 	// A 3 s deadline for the hanging main.
 	if (o.hang) s.tasks[0]!.timeout_min = 0.05;
@@ -276,10 +276,25 @@ async function sandboxedDispatchTrial(o: { noReport?: boolean; hang?: boolean; l
 	const onRun = `case "$*" in *${IN.dispatch}*) FAKE_ARGV=${JSON.stringify(argvFile)} ${o.noReport ? "FAKE_NO_REPORT=1 " : ""}${o.hang ? "FAKE_HANG=1 " : ""}${o.linger ? "FAKE_LINGER=1 " : ""}exec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(dir, "main.cjs"))} "$@";; esac
 for x in "$@"; do case "$x" in *:/out) o="\${x%%:/out}"; : > "$o/diff.patch"; a=("$@"); printf '{"status":0,"head":"%s"}' "\${a[$(($#-2))]}" > "$o/state.json";; esac; done`;
 	const d = fakeDocker(dir, { quick: true, onRun });
+	// The run's stop, fired while the runner's removal is being confirmed (after the main exited on its own).
+	const stop = new AbortController();
+	let bin = d.bin;
+	if (o.abortDuringConfirm) {
+		const marker = join(dir, "confirming");
+		bin = join(dir, "docker-slow-rm");
+		writeFileSync(bin, `#!/bin/sh\nif [ "$1" = rm ] && [ ! -e ${JSON.stringify(marker)} ]; then touch ${JSON.stringify(marker)}; sleep 1; fi\nexec ${JSON.stringify(d.bin)} "$@"\n`);
+		chmodSync(bin, 0o755);
+		const poll = setInterval(() => {
+			if (existsSync(marker)) {
+				clearInterval(poll);
+				stop.abort("run stopped: Docker storage low");
+			}
+		}, 20);
+	}
 	let registered: number | undefined;
 	const sandbox = {
 		runId: "r", user: "501:20", env: { PATH: process.env.PATH }, checkDaemon: async () => undefined,
-		image: "runner:2", docker: d.bin, confirmMs: 800, rpcExitMs: 500, sockets: { kind: "dir", path: "/tmp/pi-evals-s" },
+		image: "runner:2", docker: bin, confirmMs: 800, rpcExitMs: 500, stop: stop.signal, sockets: { kind: "dir", path: "/tmp/pi-evals-s" },
 		proxy: { endpoint: { kind: "unix", path: "/x" }, register: (_k: string, max?: number) => ((registered = max), "m"), unregister() {}, requests: () => 7, close: async () => {} },
 		broker: { endpoint: { kind: "unix", path: "/y" }, register: () => "e", unregister: async () => ({ confirmed: true, leftovers: [] }), runs: () => 0, close: async () => {} },
 	} as unknown as TrialSandbox;
@@ -344,6 +359,14 @@ test("teardown: a main that outlives its exit grace is force-removed, recorded a
 	assert.equal(r.dispatch?.forcedBy, "exit-grace");
 	assert.equal(r.dispatch?.leftover, null);
 	assert.equal(r.dispatch?.aliveAfter, 0);
+});
+
+test("teardown: a run stop that lands after the main exited on its own does not make its teardown forced", async () => {
+	const { r } = await sandboxedDispatchTrial({ abortDuringConfirm: true });
+	assert.match(r.invalid ?? "", /run stopped/, "the run's stop still makes the trial invalid");
+	assert.equal(r.dispatch?.teardown, "entry", "the entry cleaned up before the stop");
+	assert.equal(r.dispatch?.forcedBy, undefined);
+	assert.equal(r.dispatch?.leftover, 2, "the entry's report is kept");
 });
 
 // --- exp check preflight ------------------------------------------------------------------------------------------
