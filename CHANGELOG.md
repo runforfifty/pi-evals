@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0
 
 - Dispatch suites run in the trial container. The runner image (`-r2`; rebuild with `pi-evals exp image build`) carries Herdr 0.9.5, pinned by checksum, a dispatch entry, and `exp-dispatch.ts`. Each trial's container starts a headless Herdr; the main runs in its workspace and children are its panes, so they share the trial's `--network none` namespace, mounts and env. A run opens only after a self-check container shows Herdr answering, a child pane with the trial uid and env, loopback only and no egress, and a matching `exp-dispatch.ts`; otherwise it is refused with the failed step. `--unsafe-host` stays macOS-only. Design: `docs/specs/2026-11-30-dispatch-in-container.md`.
 - A dispatch trial's container gets `3 × (1 + maxConcurrent)` GiB, and its model token `400 × (1 + maxLaunches)` requests. `run.json` records `isolation.dispatch` (isolation rev 8), and the dispatch record's `leftover` counts processes left in the container.
