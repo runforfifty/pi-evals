@@ -4,7 +4,7 @@
  * results and text are looked at (to recognise a skill path, an Anchor line, a monitor id) and dropped.
  */
 import { basename } from "node:path";
-import { accountMonitors, bucketOf, bump, type DayAgg, emptyDay, type SessionSummary } from "../aggregate.ts";
+import { accountMonitors, bucketOf, bump, type DayAgg, emptyDay, type MonitorSnapshot, type SessionSummary } from "../aggregate.ts";
 import { ERA_START, ProcessTracker } from "../detectors.ts";
 import { monitorExit, type MonitorFact, monitorId, monitorStatus, monitorTime } from "../monitors.ts";
 import { dayOf } from "../paths.ts";
@@ -45,6 +45,21 @@ function textOf(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
 	return content.map((p) => (p && typeof p === "object" && (p as Obj).type === "text" ? String((p as Obj).text ?? "") : "")).join("\n");
+}
+
+function monitorSnapshot(details: Obj, ts: string | undefined): MonitorSnapshot | undefined {
+	if (details.kind !== "monitor" || details.action !== "list" || details.tone === "error") return;
+	const ms = monitorTime(ts);
+	const summary = str(details.summary);
+	if (ms === undefined || summary === undefined) return;
+	const at = new Date(ms).toISOString();
+	if (summary === "No monitors") return { at, total: 0, running: 0 };
+	// MonitorList computes this summary; result text and expanded rows contain commands and output.
+	const match = /^([1-9]\d{0,15}) (monitors?) · (0|[1-9]\d{0,15}) running$/.exec(summary);
+	if (!match || match[0] !== summary) return;
+	const total = Number(match[1]), running = Number(match[3]);
+	if (!Number.isSafeInteger(total) || running > total || match[2] !== (total === 1 ? "monitor" : "monitors")) return;
+	return { at, total, running };
 }
 
 export class SessionReader {
@@ -104,7 +119,8 @@ export class SessionReader {
 	}
 
 	feed(entry: Obj): void {
-		const ts = str(entry.timestamp) ?? this.end;
+		const entryTs = str(entry.timestamp);
+		const ts = entryTs ?? this.end;
 		if (ts && (!this.end || ts > this.end)) this.end = ts;
 		const type = entry.type;
 		if (type === "session") return this.header(entry);
@@ -123,7 +139,7 @@ export class SessionReader {
 			const role = message.role;
 			if (role === "user") this.user(entry, message, ts);
 			else if (role === "assistant") this.assistant(message, ts);
-			else if (role === "toolResult") this.toolResult(message, ts);
+			else if (role === "toolResult") this.toolResult(message, ts, entryTs);
 			else if (role === "system") this.system(message);
 		}
 	}
@@ -230,7 +246,7 @@ export class SessionReader {
 		}
 	}
 
-	private toolResult(message: Obj, ts: string) {
+	private toolResult(message: Obj, ts: string, entryTs: string | undefined) {
 		const id = str(message.toolCallId);
 		const call = id ? this.calls.get(id) : undefined;
 		const name = call?.name ?? safeName(str(message.toolName) ?? "unknown");
@@ -287,6 +303,10 @@ export class SessionReader {
 			this.work.pair({ thread: safeName(details.thread), worker: opt(details.worker), reviewer: opt(details.reviewer), item: opt(details.item), at: ts });
 		}
 		if (!isError && name === "boss_wrap") this.work.wrap(ts, details.wrapped === true);
+		if (name === "MonitorList" && message.toolName === "MonitorList" && message.isError === false) {
+			const snapshot = monitorSnapshot(details, entryTs);
+			if (snapshot && (!day.monitorSnapshot || snapshot.at > day.monitorSnapshot.at)) day.monitorSnapshot = snapshot;
+		}
 		if (!isError && details.tone !== "error" && (name === "MonitorCreate" || name === "MonitorStop")) {
 			const at = monitorTime(ts);
 			const from = monitorTime(call?.ts);

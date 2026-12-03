@@ -75,11 +75,16 @@ export function sections(m: ReportModel, lang: Lang, cards: ReturnType<typeof co
 				) + T([L("Source", "來源"), L("Count", "次數")], entries(a.sources)),
 			),
 	);
+	const snapshot = mon.snapshot;
 	const monitors = section(
 		"monitors",
 		L("Background jobs", "背景工作"),
 		meta.monitor_outcomes.meaning[lang],
-		`<p>${L("Starts recorded", "有啟動紀錄")} ${num(mon.started)}　／　${L("Endings recorded", "有結束紀錄")} ${num(mon.finished)}　／　${
+		`<p>${esc(snapshot ? L(
+			`Latest MonitorList observation (one session): ${num(snapshot.running)} running out of ${num(snapshot.total)} at ${snapshot.at} (UTC). This is not a live count.`,
+			`最近一筆 MonitorList 觀測（單一工作段）：${snapshot.at} (UTC) 當時共 ${num(snapshot.total)} 個背景工作，其中 ${num(snapshot.running)} 個正在執行。這不是即時數字。`,
+		) : L("No recorded MonitorList observation in this selection.", "所選範圍沒有 MonitorList 觀測紀錄。"))}</p>
+		<p>${L("Starts recorded", "有啟動紀錄")} ${num(mon.started)}　／　${L("Endings recorded", "有結束紀錄")} ${num(mon.finished)}　／　${
 			L("Starts with outcome unknown", "啟動後結果不明")
 		} ${num(mon.unknownOutcomes)}　／　${L("Unresolved ending records", "無法辨識的結束紀錄")} ${num(mon.unresolvedRecords)}</p>
 		<p>${label("monitor_duration_ms")} ${duration(mon.avgMs)}（${num(mon.durationN)}）</p>${

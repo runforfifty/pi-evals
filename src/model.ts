@@ -315,6 +315,7 @@ export function buildModel(options: {
 			sources: total.ask.sources,
 		},
 		monitors: {
+			snapshot: total.monitorSnapshot ?? null,
 			started: total.monitors.started,
 			finished: total.monitors.finished,
 			unknownOutcomes: total.monitors.unknownOutcomes,

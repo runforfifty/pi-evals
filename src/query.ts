@@ -67,6 +67,10 @@ export function query(view: View, options: { since?: string; days?: number; proj
 		const w = m.weekly?.monitors;
 		if (w) body.push(`weekly jobs ending in error: ${w.before.errors}/${w.before.calls} -> ${w.after.errors}/${w.after.calls}`);
 		const mo = m.monitors;
+		const snapshot = mo.snapshot;
+		body.push(snapshot
+			? `Latest MonitorList observation (one session): ${snapshot.running} running out of ${snapshot.total} at ${snapshot.at} (UTC). This is not a live count.`
+			: "No recorded MonitorList observation in this selection.");
 		body.push(`starts recorded ${mo.started}; endings recorded ${mo.finished}; starts with outcome unknown ${mo.unknownOutcomes}; unresolved ending records ${mo.unresolvedRecords}`);
 		body.push(`outcomes: ${Object.entries(mo.statuses).map(([k, v]) => `${k} ${v}`).join(", ") || "n/a"}; avg time to ending evidence ${sec(mo.avgMs)} (n=${mo.durationN})`);
 		body.push("Endings can lack a recorded start. Unknown does not mean still running. Time uses live duration or time from the create result to the wake.");

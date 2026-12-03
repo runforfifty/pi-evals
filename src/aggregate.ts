@@ -12,6 +12,13 @@ export interface ToolAgg {
 	durN: number;
 }
 
+export interface MonitorSnapshot {
+	/** UTC result time in ISO 8601. */
+	at: string;
+	total: number;
+	running: number;
+}
+
 interface MonitorAgg {
 	started: number;
 	finished: number;
@@ -41,6 +48,8 @@ export interface DayAgg {
 	skillCost: Record<string, number>;
 	ask: { calls: number; cancelled: number; errors: number; durSum: number; durN: number; buckets: number[]; sources: Record<string, number> };
 	monitors: MonitorAgg;
+	/** Latest MonitorList observation from one session in this bucket, not an additive count. */
+	monitorSnapshot?: MonitorSnapshot;
 	/** Subagent launches by `role|model`. */
 	subagents: Record<string, number>;
 	/** Cost and sessions of subagent sessions by the role their parent gave them (filled when the index links them). */
@@ -122,6 +131,7 @@ export function mergeDay(into: DayAgg, from: DayAgg): DayAgg {
 	addCounts(into.skillCost, from.skillCost);
 	mergeAsk(into.ask, from.ask);
 	mergeMonitors(into.monitors, from.monitors);
+	if (from.monitorSnapshot && (!into.monitorSnapshot || from.monitorSnapshot.at > into.monitorSnapshot.at)) into.monitorSnapshot = from.monitorSnapshot;
 	addCounts(into.subagents, from.subagents);
 	addCounts(into.subagentCost, from.subagentCost);
 	for (const key of Object.keys(into.usage) as (keyof DayAgg["usage"])[]) into.usage[key] += from.usage[key];
