@@ -86,12 +86,11 @@ const startsAt = (lifecycle: Lifecycle) => lifecycle.runtimeStart ?? lifecycle.c
 const stoppedAfter = (terminal: Terminal, old: Terminal) => terminal.kind === "stop" && terminal.from !== undefined && when(old) < terminal.from;
 const timedOutcome = (t: Terminal) => t.kind === "live" || (t.kind === "wake" && t.queuedAt !== undefined);
 
-function excludesClosed(candidate: Lifecycle, others: Lifecycle[], terminal: Terminal): boolean {
+function excludesByOutcome(candidate: Lifecycle, others: Lifecycle[], terminal: Terminal): boolean {
 	return candidate.terminals.some((old) => {
 		const closedAt = when(old);
 		// There must be positive evidence that a separate candidate could have started after this one ended.
 		if (!others.some((lifecycle) => (startsAt(lifecycle) ?? -Infinity) > closedAt)) return false;
-		if (stoppedAfter(terminal, old)) return true;
 		// Two timed observations with mutually exclusive outcomes are not repeats of the same terminal.
 		return timedOutcome(terminal) && timedOutcome(old)
 			&& old.status !== "finished" && terminal.status !== "finished" && old.status !== terminal.status
@@ -171,25 +170,25 @@ export function reconcileMonitors(facts: MonitorFact[], boundaries: number[] = [
 				unresolved.push(t);
 				continue;
 			}
-			const candidates = lifecycles.filter((lifecycle) => {
+			const lanes = orphans.get(epoch) ?? [];
+			const started = lifecycles.filter((lifecycle) => {
 				const start = startsAt(lifecycle);
 				const c = lifecycle.create;
 				return start !== undefined && start <= at && epochOf(start) === epoch && (!c || epochOf(c.at) === epoch);
 			});
-			if (candidates.length) {
-				const matches = candidates.length === 1 ? candidates : candidates.filter((lifecycle) => !excludesClosed(lifecycle, candidates, t));
-				if (matches.length === 1) matches[0].terminals.push(t);
-				else unresolved.push(t);
-			} else {
-				// An ending need not have a create. A later successful stop is positive
-				// evidence of another lifecycle if the earlier ones were already terminal.
-				const lanes = orphans.get(epoch) ?? [];
-				const matches = lanes.filter(({ terminals }) => !terminals.some((old) => stoppedAfter(t, old)));
-				if (!matches.length) lanes.push({ terminals: [t] });
-				else if (matches.length === 1 && (epoch >= 0 || when(matches[0].terminals[0]) === at)) matches[0].terminals.push(t);
-				else unresolved.push(t);
+			// A successful stop after a known closure is independently observed evidence
+			// for another lifecycle, even when no create for that later job was recorded.
+			const candidates = [...started, ...lanes].filter(({ terminals }) => !terminals.some((old) => stoppedAfter(t, old)));
+			if (candidates.length === 0) {
+				lanes.push({ terminals: [t] });
 				orphans.set(epoch, lanes);
+				continue;
 			}
+			const matches = candidates.length === 1 ? candidates : candidates.filter((lifecycle) => !excludesByOutcome(lifecycle, candidates, t));
+			const match = matches[0];
+			// Without an epoch or a start, different times alone prove neither reuse nor duplication.
+			if (matches.length === 1 && (!lanes.includes(match) || epoch >= 0 || when(match.terminals[0]) === at)) match.terminals.push(t);
+			else unresolved.push(t);
 		}
 
 		for (const { create, terminals } of lifecycles.concat([...orphans.values()].flat())) {

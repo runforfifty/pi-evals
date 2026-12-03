@@ -105,6 +105,21 @@ test("non-overlapping successful stops are distinct even without recorded create
 	assert.deepEqual({ started, finished, unknownOutcomes, statuses }, { started: 0, finished: 2, unknownOutcomes: 0, statuses: { stopped: 2 } });
 });
 
+test("a successful stop cannot join the only candidate when it was already terminal before the call", () => {
+	const cases = [
+		{ monitorRecords: [live(5, 1, "completed", 1.5)], entries: [...stop(14, 1, "stopped")], started: 0, statuses: { completed: 1, stopped: 1 } },
+		{ monitorRecords: [live(5, 1, "completed", 1.5)], entries: [...create(1, 1), ...stop(14, 1, "stopped")], started: 1, statuses: { completed: 1, stopped: 1 } },
+		{ monitorRecords: [], entries: [...create(1, 1), ...stop(4, 1, "stopped"), ...stop(14, 1, "stopped")], started: 1, statuses: { stopped: 2 } },
+	];
+	for (const item of cases) {
+		const { summary } = transcript(...item.entries);
+		const { started, finished, unknownOutcomes, statuses } = overlayLive(summary.days, item.monitorRecords)[DAY].monitors;
+		assert.deepEqual({ started, finished, unknownOutcomes, statuses }, { started: item.started, finished: 2, unknownOutcomes: 0, statuses: item.statuses });
+	}
+	const overlap = transcript(...create(1, 1), ...stop(4, 1, "stopped"), ...stop(4.5, 1, "stopped")).summary.days[DAY].monitors;
+	assert.equal(overlap.finished, 1, "overlapping stop calls do not prove a second lifecycle");
+});
+
 test("a legacy delivery cannot close a later create when an older orphan could have produced it", () => {
 	const { summary } = transcript(wake(6, 1, "completed", 5, 0), ...create(11, 1), wake(15, 1, "completed"), wake(16, 1, "completed", 5, 0));
 	const { started, finished, unknownOutcomes, unresolvedRecords } = summary.days[DAY].monitors;
