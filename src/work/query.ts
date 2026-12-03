@@ -23,13 +23,12 @@ export function itemsView(w: WorkModel | null): string[] {
 		`finished cost ${usd(w.cost.main + w.cost.child)} = subagents ${usd(w.cost.child)} exact + main ${usd(w.cost.main)} estimated (even split among items open at once; ${usd(w.cost.unattributed)} outside any item)`,
 		`median item ${usd(w.cost.median)}, ${w.cost.medianMinutes ?? "n/a"} min in progress`,
 		`closed by: ${kinds || "none"}`,
-		`stall time in finished items, by wake or wait signal (overlapping items can share time): ${stalls || "none"}`,
-		`observed wait starts (UTC start day, recorded session’s project): tower ${tower ?? "unmeasured"}, device ${device ?? "unmeasured"}; ledger only, not live. Ambiguous projects count only without a project filter.`,
-		`anonymous idle gaps: ${idle ?? "unmeasured"} (tracked main sessions; closed gaps ≥2m without a recorded question or wait event, not blockers)`,
+		`stall time in finished items (can overlap): ${stalls || "none"}`,
+		`observed wait starts (UTC day, recorded session): tower ${tower ?? "unmeasured"}, device ${device ?? "unmeasured"}; anonymous idle gaps: ${idle ?? "unmeasured"}`,
 		"Median costs for similar work (differences, not causes):",
 	];
 	for (const c of w.compare) out.push(summary(c));
-	if (w.open.length) out.push("in progress at extract, last observed state:");
+	if (w.open.length) out.push("in progress at extract:");
 	for (const o of w.open.slice(0, 4)) {
 		const state = o.kind === "idle" ? "idle (reason unknown)" : o.kind === "working" ? "no recorded stop" : `${o.kind}${o.on ? ` on ${o.on}` : ""}`;
 		out.push(`- ${quote(o.title || o.key)} ${state}, ${mins(o.waitMinutes)}`);
