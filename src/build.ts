@@ -12,6 +12,7 @@ import type { Checkpoint } from "./extract/run.ts";
 import { dayOf, type Layout, type Settings } from "./paths.ts";
 import { type EvalRecord, NAMES, traceId } from "./schema.ts";
 import { liveFiles, readRecords } from "./store.ts";
+import { stopRow } from "./stops.ts";
 import { ANCHORLOOP, joinWork, Lines, sbDirOf, writeWork } from "./work/join.ts";
 
 export interface DaysIndex {
@@ -202,7 +203,8 @@ export function buildIndex(options: { layout: Layout; settings: Settings; checkp
 		if (Object.keys(labels).length) sessionEvals[s.sessionId] = labels;
 		add(s.project, days);
 		rows.push({ ...rowOf(s.start, s.project, s.kind === "subagent", s.cost, days, s.evals), id: traceId(s.sessionId, "labels"),
-			linked: s.kind === "subagent" ? Boolean(s.parentId || (s.logicalId && links.has(s.logicalId))) : undefined });
+			linked: s.kind === "subagent" ? Boolean(s.parentId || (s.logicalId && links.has(s.logicalId))) : undefined,
+			...(s.stops ? { m: s.stops.model ?? s.model, sf: stopRow(s.stops) } : {}) });
 	}
 	let liveOnly = 0;
 	for (const [id, records] of bySession) {

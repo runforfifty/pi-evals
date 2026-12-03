@@ -17,14 +17,17 @@
  */
 import { PlanGraphTracker } from "./plan-graph.ts";
 import type { Label } from "./schema.ts";
+import { prematureResult, stallResult, type StopFacts, StopTracker } from "./stops.ts";
 
 /**
  * anchorloop 3.0.0 (one anchor rule and the close guard) reached this setup when weihung-basic-agent pinned it
  * (commit 9f72366, 2026-11-23T10:51:07Z). Sessions that started earlier are out of scope.
  */
 export const ERA_START = "2026-11-23T10:51:07.000Z";
-export const DETECTORS = ["anchor_before_first_edit", "check_after_last_edit", "todo_evidence", "close_guard_quiet", "plan_names_graph"] as const;
+export const DETECTORS = ["anchor_before_first_edit", "check_after_last_edit", "todo_evidence", "close_guard_quiet", "plan_names_graph", "no_premature_stop", "no_silent_stall"] as const;
 export type DetectorName = (typeof DETECTORS)[number];
+/** Judged in every session, not only in the anchorloop era: sb mains live for weeks, and a stop or a stall is no anchorloop rule. */
+const EVERY_SESSION: ReadonlySet<DetectorName> = new Set(["plan_names_graph", "no_premature_stop", "no_silent_stall"]);
 export interface DetectorResult {
 	name: DetectorName;
 	label: Label;
@@ -127,12 +130,14 @@ export class ProcessTracker {
 	private briefAnchor = false;
 	private notices = new Map<NoticeKind, number>();
 	private plan = new PlanGraphTracker();
+	private stops = new StopTracker();
 
 	/** Notice kinds seen so far, for `anchorloop.close_guard.notice` records. */
 	feed(raw: unknown): NoticeKind | undefined {
 		const entry = raw as Entry;
 		const seq = ++this.seq;
 		if (entry && typeof entry === "object") this.plan.feed(entry as Record<string, unknown>);
+		this.stops.feed(entry);
 		if (entry?.type === "custom" && entry.customType === "todo/v1" && entry.data?.v === 1 && Array.isArray(entry.data.tasks)) {
 			this.tasks = entry.data.tasks;
 			return undefined;
@@ -216,10 +221,17 @@ export class ProcessTracker {
 		if (this.runs.length > MAX_RUNS) this.runs.splice(0, this.runs.length - MAX_RUNS);
 	}
 
+	/** Premature stops, stalls, loops and restarts: the numbers behind `no_premature_stop` and `no_silent_stall`. */
+	stopFacts(): StopFacts {
+		return this.stops.result();
+	}
+
 	results(inScope: boolean): DetectorResult[] {
-		// The anchorloop era bounds the anchorloop rules only; the sb planning rule is judged in every session (long-lived mains started earlier).
-		if (!inScope) return [...DETECTORS_ALL.filter((name) => name !== "plan_names_graph").map((name): DetectorResult => ({ name, label: "na", explanation: "out_of_scope_pre_3.0" })), this.plan.results()];
-		return [this.anchorFirst(), this.checkAfter(), this.todoEvidence(), this.quiet(), this.plan.results()];
+		const facts = this.stops.result();
+		const every: DetectorResult[] = [this.plan.results(), { name: "no_premature_stop", ...prematureResult(facts) }, { name: "no_silent_stall", ...stallResult(facts) }];
+		// The anchorloop era bounds the anchorloop rules only.
+		if (!inScope) return [...DETECTORS_ALL.filter((name) => !EVERY_SESSION.has(name)).map((name): DetectorResult => ({ name, label: "na", explanation: "out_of_scope_pre_3.0" })), ...every];
+		return [this.anchorFirst(), this.checkAfter(), this.todoEvidence(), this.quiet(), ...every];
 	}
 
 	private anchorFirst(): DetectorResult {

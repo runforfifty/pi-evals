@@ -5,8 +5,9 @@ import { labelsView } from "./labels-query.ts";
 import { select } from "./report/findings.ts";
 import type { Rate } from "./model.ts";
 import { itemsView } from "./work/query.ts";
+import { stopsView } from "./stops-model.ts";
 
-export const VIEWS = ["findings", "items", "labels", "skills", "packages", "ask_user", "monitors", "subagents", "process", "cost", "changes", "coverage"] as const;
+export const VIEWS = ["findings", "items", "labels", "skills", "packages", "ask_user", "monitors", "subagents", "process", "stops", "cost", "changes", "coverage"] as const;
 export type View = (typeof VIEWS)[number];
 export const MAX_BYTES = 1900;
 
@@ -88,6 +89,8 @@ export function query(view: View, options: { since?: string; days?: number; proj
 			}
 		}
 		body.push(`close-guard reminders: ${Object.entries(m.process.notices).map(([k, v]) => `${k} ${v}`).join(", ") || "none"}`);
+	} else if (view === "stops") {
+		body.push(...stopsView(m.stops.groups, m.stops.minSessions));
 	} else if (view === "cost") {
 		body.push(`total $${m.cost.total}; per session ${m.cost.perSession.value === null ? "n/a" : `$${m.cost.perSession.value.toFixed(2)}`} (n=${m.cost.perSession.n}); tokens ${m.totals.tokens}`);
 		body.push("cost of sessions loading skill (not caused by it):");

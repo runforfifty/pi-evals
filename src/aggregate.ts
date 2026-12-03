@@ -1,6 +1,7 @@
 /** Additive per-day aggregates. A session summary holds one per UTC day; the index sums them by day and project. */
 import type { DetectorName, NoticeKind } from "./detectors.ts";
 import type { Label } from "./schema.ts";
+import type { StopFacts, StopRow } from "./stops.ts";
 import type { SessionWork } from "./work/track.ts";
 
 export interface ToolAgg {
@@ -163,6 +164,8 @@ export interface SessionSummary {
 	/** Session-level detector results (`na` outside the anchorloop 3.x era). */
 	evals: Partial<Record<DetectorName, { label: Label; value?: number; explanation: string }>>;
 	notices: Partial<Record<NoticeKind, number>>;
+	/** Premature stops, stalls, loops and restarts (stops.ts); absent in summaries from extractor 7 and older. */
+	stops?: StopFacts;
 	/** Hash of the skill catalog pi offered this session (names in the index's catalog table). */
 	catalog?: string;
 	days: Record<string, DayAgg>;
@@ -193,6 +196,9 @@ export interface SessionRow {
 	nt: number;
 	/** Detector → 1 pass, 0 fail (in scope and applicable only). */
 	ev: Record<string, 0 | 1>;
+	/** The model with the most replies, and the stop facts, when the summary has them. */
+	m?: string;
+	sf?: StopRow;
 }
 
 export function rowOf(start: string, project: string, subagent: boolean, cost: number, days: Record<string, DayAgg>, evals: Record<string, { label: Label } | undefined> = {}): SessionRow {

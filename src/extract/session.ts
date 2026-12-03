@@ -454,6 +454,7 @@ export class SessionReader {
 			tokens: this.tokens,
 			toolCalls: this.toolCalls,
 			evals,
+			stops: this.tracker.stopFacts(),
 			notices: this.notices,
 			days: this.days,
 		};

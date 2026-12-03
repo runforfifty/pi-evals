@@ -62,7 +62,10 @@ test("process detectors run on the session and land in the summary and as evalua
 	assert.equal(summary.evals.close_guard_quiet?.explanation, "no_passing_run");
 	const evals = records.filter((r) => r.name === "gen_ai.evaluation.result");
 	assert.equal(summary.evals.plan_names_graph?.explanation, "not_sb_main");
-	assert.equal(evals.length, 5);
+	assert.equal(summary.evals.no_premature_stop?.label, "pass");
+	assert.equal(summary.evals.no_silent_stall?.explanation, "no_silence");
+	assert.equal(summary.stops?.model, "claude-bridge/claude-opus-5-5");
+	assert.equal(evals.length, 7);
 	for (const e of evals) {
 		assert.equal(e.attrs["eval.annotator_kind"], "CODE");
 		assert.equal(e.attrs["eval.scope"], "session");
@@ -71,7 +74,7 @@ test("process detectors run on the session and land in the summary and as evalua
 
 test("sessions before 2026-11-23 are out of scope for detectors", () => {
 	const { summary } = read("/s/a.jsonl", sessionLines(richSession(HOME, "s-old", "2026-10-02T10:00:00.000Z")));
-	for (const [name, result] of Object.entries(summary.evals)) assert.equal(result?.explanation, name === "plan_names_graph" ? "not_sb_main" : "out_of_scope_pre_3.0");
+	for (const [name, result] of Object.entries(summary.evals)) assert.equal(result?.explanation, name === "plan_names_graph" ? "not_sb_main" : name === "no_premature_stop" ? "no_continue_needed" : name === "no_silent_stall" ? "no_silence" : "out_of_scope_pre_3.0");
 });
 
 test("a subagent session knows its logical id and parent from its file name and brief", () => {
@@ -121,9 +124,9 @@ test("bash counts as a skill load only when the whole command prints one SKILL.m
 	assert.deepEqual(skillsFromCommand("sed -i 's/a/b/' skills/a/SKILL.md"), []);
 });
 
-test("out-of-scope sessions do not add to the per-day anchorloop detector counts; the sb planning rule still counts", () => {
+test("out-of-scope sessions do not add to the per-day anchorloop detector counts; the sb planning rule and the stop detectors still count", () => {
 	const { summary } = read("/s/a.jsonl", sessionLines(richSession(HOME, "s-old2", "2026-10-02T10:00:00.000Z")));
-	assert.deepEqual(summary.days["2026-10-02"].detectors, { plan_names_graph: { pass: 0, fail: 0, na: 1 } });
+	assert.deepEqual(summary.days["2026-10-02"].detectors, { plan_names_graph: { pass: 0, fail: 0, na: 1 }, no_premature_stop: { pass: 1, fail: 0, na: 0 }, no_silent_stall: { pass: 1, fail: 0, na: 0 } });
 });
 
 test("F009: a skill path is normalised before it is named", async () => {

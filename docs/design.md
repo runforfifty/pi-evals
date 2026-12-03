@@ -71,6 +71,20 @@ These are process checks on observable events, which suits a process skill whose
 A session's anchorloop version is the newest pin in the change timeline at or before the session's start, so a pin at 16:46 splits that day's sessions at 16:46.
 A detector that measures a package version's arrival names it in its metadata (`introducedIn`; `plan_names_graph`: pi-straw-boss 0.101.0). The process view and the report then also split its results by that package's version at each session's start, and before and from that version; the pin change that brings the version, or skips past it (0.100.2 → 0.102.0), is always highlighted on the change strip and captioned with the version it includes. A session picks up a new package version only after `/reload` or a restart, and it is split by its start, so a long-lived main reloaded after the pin still counts on the earlier side; read the "from" side as fresh sessions only.
 
+### Stops and stalls (0.14.0)
+
+The owner asked, 2026-12-02, for a Premature Stop Rate and an Agent Stall measure, 「so I can decide if I use sol or sonnet for subagents」, listing Premature Stop Rate, Silent Stall Rate, Stalls per Hour, Stall Duration, Stall Time Ratio, Unproductive Loop Rate and Manual Restart Rate, 「you don't need to measure all, but plan the effective POC」.
+`src/stops.ts` reads each session in file order; the numbers are summed by session kind and main model (`src/stops-model.ts`), since the decision is per model.
+
+- A turn ends at an assistant message with no tool call: `stop`, `aborted` (an interrupt) or `error`/`length`.
+- A stop is premature when the next prompt only asks to go on: a short human request (at most 80 characters: `continue`, `keep going`, `can you continue?`, `what are you waiting for`, 「繼續」), or pi-goal's automatic `Continue the active /goal until it is complete:`, which it sends after a turn that neither completed, waited on nor blocked the goal. The session's last stop is also premature when the agent's own todos are still pending or in progress with no `waitsOn` or `until`. A continue after an error or an interrupt is not counted; an interrupt followed by a prompt is a manual restart.
+- A silent stall is a gap with no session entry while a turn is open: two minutes or more before a reply (`model_silence`, the same bound as an item stall), or ten minutes or more before the result of a tool that does not wait for someone by design (`tool_silence`; tests and builds take minutes). Questions, subagent launches, peers, robot_hand and waits are not stalls, and their time is not turn time; nor is any result of a parallel batch that holds one, since pi writes a batch's results together when the last call finishes. A display-only message does not open a turn until the agent answers it, and the clock starts at the newest such message, so idle time between turns stays out. A turn can also end right after a tool result (goal_wait and other terminating tools) or on an interrupt or error that carried tool calls; the time to the next prompt is not turn time, and the interrupt counts toward a restart.
+- An unproductive loop is three identical tool calls (same tool, same arguments) in a row within one turn.
+
+On the maintainer's last seven days (2,609 files, `evals_query stops`), subagent sessions had a premature stop / a silent stall at 3.1% / 3.9% on Sol (n=435), 0.9% / 9.7% on Opus (n=352) and 0.0% / 2.2% on Sonnet (n=91); stalls took 2.2%, 12.6% and 1.3% of their turn time. Most premature stops in mains were pi-goal continuations (263 of 333). A check of final reports for words like "incomplete" or "not done" was dropped: it matched domain words (an "incomplete generation") as often as a partial report.
+
+Limits: a reply is written when it ends, so a long streamed reply counts as silence; that is what a watcher reading the file sees, not proof of a hung provider. A continue in more words, or a parent's subagent cancel and relaunch, is not counted. A failover inside a session is credited to the model with most replies. The model rows hint at a difference; each needs at least 20 sessions and the same kind of work to compare.
+
 ### Change impact
 
 Each change gets the same handful of numbers for the sessions that started in the 7 days (by default) before the change's time and in the 7 days from it, with the session count on each side.
@@ -122,7 +136,7 @@ A label is tied to the session and the todo item in progress, keyed as back-fill
 `undo` appends a withdrawal instead of rewriting the file, so a label another session appends at the same moment cannot be lost.
 `/evals label <your words>` (「/evals label 後面應該允許接 prompt。要求 agent 根據格式標注」) sends the words to the agent, which formats them into rows; the command, not the agent, supplies the note, and the right to write a human row (`on_behalf: "user"`) opens when that turn starts and closes at its end.
 
-The agent's `evals_label` takes enumerated names and nothing else, and its tool text stays near 690 bytes, since every session pays for it.
+The agent's `evals_label` takes enumerated names and nothing else, and its tool text stays near 690 bytes, since every session pays for it (near 740 from 0.14.0, whose two stop rules it must accept).
 Its rows never enter the agreement: an agent's own account of being corrected is not a verdict on the code.
 They are counted as 「被糾正」 by rule, failure type, the skills loaded before the correction, and the anchorloop version at the time.
 The count covers corrections that were logged, not every mistake; with fewer than 20, the report says it is too few to show a trend.
