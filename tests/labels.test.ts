@@ -111,7 +111,7 @@ test("/evals label without arguments asks for the rule, the verdict and an optio
 	h.answers.push("動手前先說好怎麼驗證", "沒照做", "先改檔才說要測");
 	await h.run("label");
 	assert.deepEqual(h.asked.map((a) => a.kind), ["select", "select", "input"]);
-	assert.deepEqual(h.asked[0].options, ["動手前先說好怎麼驗證", "最後一次修改後有跑檢查", "完成的待辦附有證據", "收尾時不需要提醒", "排工作時說清楚怎麼分工", "其他"]);
+	assert.deepEqual(h.asked[0].options, ["動手前先說好怎麼驗證", "最後一次修改後有跑檢查", "完成的待辦附有證據", "收尾時不需要提醒", "排工作時說清楚怎麼分工", "做完才停", "做到一半沒有卡住不動", "其他"]);
 	assert.deepEqual(h.asked[1].options, ["照做", "沒照做", "看不出來"]);
 	const [row] = h.raw();
 	assert.equal(row.evaluation_name, "anchor_before_first_edit");
@@ -191,7 +191,7 @@ test("evals_label records an agent correction with names only and rejects free t
 	// Small on purpose: every session pays for the tool's text.
 	const text = tool.description + (tool.promptSnippet ?? "") + JSON.stringify(tool.parameters);
 	assert.ok(tool.description.length <= 200, `description ${tool.description.length}`);
-	assert.ok(Buffer.byteLength(text) < 720, `tool text ${Buffer.byteLength(text)} bytes`);
+	assert.ok(Buffer.byteLength(text) < 760, `tool text ${Buffer.byteLength(text)} bytes`);
 });
 
 /** A one-day index whose sessions s1..s3 are indexed (hashed ids), plus code verdicts for them. */

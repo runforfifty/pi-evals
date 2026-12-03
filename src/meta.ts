@@ -311,6 +311,32 @@ export const DETECTOR_META: Record<string, DetectorMeta> = {
 			fail: t("Creates three todos with no graph, gets sb's reminder, and adds a fourth without one.", "建立三項待辦沒標分工方式，收到 sb 提醒後又加了第四項，仍然沒標。"),
 		},
 	},
+	no_premature_stop: {
+		label: t("Stopped only when done", "做完才停"),
+		meaning: t("The agent did not end a turn while work it could do was left: nobody had to tell it to continue.", "代理人沒有在還有能做的事時就結束這一輪：不需要別人叫它繼續。"),
+		goodDirection: "higher",
+		howComputed: t(
+			"Fails when a turn that ended normally is followed by a prompt that only says to continue (a short 'continue', 'keep going', 繼續, or pi-goal's automatic continuation), or when the session's last turn ended with the agent's own todos still pending or in progress and no wait set. Sessions with no turn that ended normally do not count. Judged in every session.",
+			"正常結束的一輪之後，下一個提示只是叫它繼續（簡短的「continue」、「keep going」、「繼續」，或 pi-goal 的自動續做），或工作階段最後一輪結束時，代理人自己的待辦還在待做或進行中、也沒標等待，即不通過。沒有正常結束過一輪的不算。每個工作階段都判定。",
+		),
+		example: {
+			pass: t("Finishes all three todos, reports, and the next prompt is a new request.", "三項待辦都做完、回報，下一個提示是新的要求。"),
+			fail: t("Reports after one of three todos; the user replies 'continue'.", "三項待辦只做完一項就回報，使用者回「繼續」。"),
+		},
+	},
+	no_silent_stall: {
+		label: t("Never went silent mid-turn", "做到一半沒有卡住不動"),
+		meaning: t("While a turn was open, the session never sat without any activity for long.", "一輪還沒結束時，工作階段沒有長時間毫無動靜。"),
+		goodDirection: "higher",
+		howComputed: t(
+			"Fails when, inside a turn, the session file got no entry for two minutes or more before a model reply, or for ten minutes or more before the result of a tool that does not wait for someone by design (questions, subagents, peers and waits are left out). A long reply is written when it ends, so its streaming time counts as silence. Sessions with no turn do not count.",
+			"一輪進行中，工作階段檔案在模型回覆前超過兩分鐘沒有任何新紀錄，或在一個本來不需要等人的工具（問問題、子代理、其他工作階段、等待類工具除外）回傳前超過十分鐘沒有新紀錄，即不通過。很長的回覆要寫完才記錄，所以串流的時間也算在沉默裡。沒有任何一輪的不算。",
+		),
+		example: {
+			pass: t("Every reply arrives within a minute of the previous tool result.", "每次回覆都在上一個工具結果後一分鐘內出現。"),
+			fail: t("After a tool result, nothing is written for seven minutes until the next reply.", "一個工具結果之後，七分鐘都沒有任何紀錄，才出現下一次回覆。"),
+		},
+	},
 };
 
 export const NOTICE_META: Record<string, Text> = {

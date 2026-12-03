@@ -12,6 +12,7 @@ Agents can read the same numbers through one tool, `evals_query`, and log a corr
 - **Monitors**: background jobs by outcome and duration.
 - **Subagents**: launches by role and model, and their cost by role.
 - **Process**: four checks of the anchorloop rules per session, and one of the Straw Boss planning rule (a coordinator or standing main names its plan's graph), for sessions started after anchorloop 3.0.0 was pinned (2026-11-23T10:51:07Z); see [docs/design.md](docs/design.md#process-detectors).
+- **Stops and stalls**: by session kind (main or subagent) and main model, how often the agent stopped before its work was done (premature stop: the next prompt only said continue, or the last stop left its own todos open), went silent inside a turn (two minutes before a reply, ten inside a tool that does not wait for someone), repeated one tool call three times in a row, or was interrupted and prompted again; with stalls per hour, their mean and longest duration, and their share of turn time. Read it with `evals_query` view `stops` to compare models for subagents; see [docs/design.md](docs/design.md#stops-and-stalls-0140).
 - **Cost**: model cost and tokens, and the cost of the sessions that loaded each skill.
 - **Work items**: each todo task from the moment it is switched to in progress until it is done or deleted: what it cost (subagents exactly, the main agent as an even share), where it closed (reviewer approval, a landed car, a wrap, evidence), where it stalled and on whom, and whether one way of working is cheaper than another of the same kind.
 - **Your labels and corrections**: your verdict on a process rule, given in the moment with `/evals label` or after the fact, and the corrections an agent logs when you correct how it worked.
@@ -49,7 +50,7 @@ The observer loads in every session, subagents included.
 | `/evals report [--since YYYY-MM-DD \| --days N] [--project <key>]` | Builds the linked date ranges, or one custom report when a start date or day count is given. |
 | `/evals mark <note>` | Adds a note to the change timeline, e.g. `/evals mark workers moved to gpt-6.2-astra`. |
 | `/evals label` | Labels the current session while the work is in front of you: pick a rule (or 「其他」), then 照做, 沒照做 or 看不出來, then an optional note in your own words. |
-| `/evals label <rule> pass\|fail\|unclear [note]` | The same in one line; `<rule>` is a check name (`anchor_before_first_edit`, `check_after_last_edit`, `todo_evidence`, `close_guard_quiet`, `plan_names_graph`) or `other`. |
+| `/evals label <rule> pass\|fail\|unclear [note]` | The same in one line; `<rule>` is a check name (`anchor_before_first_edit`, `check_after_last_edit`, `todo_evidence`, `close_guard_quiet`, `plan_names_graph`, `no_premature_stop`, `no_silent_stall`) or `other`. |
 | `/evals label <your words>` | Anything else, e.g. `/evals label 剛剛沒先跑測試就說完成`: the agent turns your words into labels with `evals_label` and says in one line what it recorded. The verdict is yours and your words are kept as the note. |
 | `/evals label undo` | Withdraws the current session's last label given in the moment. |
 | `/evals run` | Lists the shipped analysis scripts, each with what it is for. |
@@ -226,12 +227,13 @@ By default the trial agent is one headless pi. A suite whose `suite.json` has a 
 ### The `evals_query` tool
 
 Start with `findings` (under 1,500 bytes), then follow one pointer if you need the counts.
-An agent calls `evals_query` with a `view` (`findings`, `items`, `labels`, `skills`, `packages`, `ask_user`, `monitors`, `subagents`, `process`, `cost`, `changes`, `coverage`) and optional `since` and `project`.
+An agent calls `evals_query` with a `view` (`findings`, `items`, `labels`, `skills`, `packages`, `ask_user`, `monitors`, `subagents`, `process`, `stops`, `cost`, `changes`, `coverage`) and optional `since` and `project`.
 The result is plain text under 2 KB, covering the latest 30 UTC dates through the last extract unless you give `since`.
 `findings` flags the biggest package error-rate rise and a rise in jobs ending in error when the later of two complete weeks is at least five percentage points higher, with at least 20 calls or endings in **each** week.
 It also counts offered skills with no loads in the selected period and checks whether all old files are indexed.
 The [analysis skill](skills/analyzing-evals/SKILL.md) includes three read-only commands for a change’s full comparison, a skill’s daily session counts, and a package’s daily errors.
 The tool never starts an extract.
+`stops` gives one line per session kind and model: premature stop rate (and per stop), silent stall rate, stalls per hour, mean and longest stall, stall share of turn time, loop rate and restart rate; a row under 20 sessions is starred.
 `labels` gives your labels by when they were given, how often the code checks agree with them, and the corrections agents logged; `findings` adds a line when three or more corrections share a rule and failure type.
 
 ### The `evals_label` tool

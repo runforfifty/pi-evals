@@ -50,8 +50,12 @@ Back-fill rebuilds each session's items from its `todo/v1` snapshots, diffed alo
 | `todo_evidence` | `all_evidenced` | `completed_without_evidence` (value = share with evidence) | `no_completed_task` |
 | `close_guard_quiet` | `no_notice` | the commonest notice kind | `no_edit` |
 | `plan_names_graph` | `graph_at_first_create`, `graph_after_rule`, `graph_next_todo_call` | `kept_planning_without_graph`, `plan_without_graph` | `not_sb_main`, `no_plan` |
+| `no_premature_stop` | `no_continue_needed` | the commonest of `user_continue`, `goal_continue`, `open_todos_at_end` | `no_stop` |
+| `no_silent_stall` | `no_silence` | the commonest of `model_silence`, `tool_silence` | `no_turn` |
 
-Sessions that started before 2026-11-23T10:51:07Z (the anchorloop 3.0.0 pin) get `na` with `out_of_scope_pre_3.0` for the four anchorloop checks; `plan_names_graph` is judged in every session, since sb mains live for weeks.
+Sessions that started before 2026-11-23T10:51:07Z (the anchorloop 3.0.0 pin) get `na` with `out_of_scope_pre_3.0` for the four anchorloop checks; `plan_names_graph`, `no_premature_stop` and `no_silent_stall` are judged in every session, since sb mains live for weeks and stops and stalls are no anchorloop rule.
+
+The session summary (extractor 8 and later) carries `stops`: the main model (most replies), `stops`, `premature` and `stalls` by reason, `stallMs`, `maxStallMs`, `busyMs` (time with a turn open), `loops`, `interrupts` and `restarts`. Each session row in `index/sessions.json` copies them as `m` and `sf` (`n`, `p`, `s`, `ms`, `mx`, `b`, `l`, `r`), and the report model's `stops.groups` sums them by session kind and model.
 
 ## Labels
 

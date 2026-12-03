@@ -10,6 +10,7 @@ import type { Coverage } from "./coverage.ts";
 import { DETECTORS, ERA_START } from "./detectors.ts";
 import { CHANGE_KIND_META, CLOSE_KIND_META, DETECTOR_META, METRICS, NOTICE_META, STALL_KIND_META } from "./meta.ts";
 import { staticOwner } from "./owners.ts";
+import { MIN_SESSIONS, stopGroups } from "./stops-model.ts";
 import { weeklyRises } from "./trends.ts";
 import { asksModel } from "./asks.ts";
 import { labelsModel } from "./labels.ts";
@@ -367,6 +368,7 @@ export function buildModel(options: {
 		},
 		coverage: options.coverage ?? null,
 		work: workModel(options.work, filter),
+		stops: { minSessions: MIN_SESSIONS, groups: stopGroups(selected) },
 	};
 }
 

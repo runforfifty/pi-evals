@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Premature stop and stall analytics. Two detectors, `no_premature_stop` (the next prompt only said continue, or pi-goal continued, or the last stop left own todos open) and `no_silent_stall` (no session entry for two minutes before a reply, or ten inside a tool that does not wait by design), judged in every session. Per-session facts (main model, stops, stalls, stall time, turn time, loops, restarts) reach the summary, session rows and the report model's `stops`, and `evals_query` view `stops` prints premature stop, silent stall, stalls per hour, stall duration, stall time share, loop and restart rates by session kind and model. Extractor 8: the next extract reads every session again.
+
 ## 0.13.1
 
 - A todo moved to another session with pi-todo-ledger `move` counts as a handoff, not a delete. Source and destination join by `uid`, legacy rows by `origin.session` and `origin.id`; a task completed after the move counts for the receiver. A move no session received is reported as `orphaned_move`. Neither counts as a deletion at the source.
