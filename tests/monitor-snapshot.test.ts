@@ -75,7 +75,7 @@ test("the latest observation comes from one session in the selected UTC days and
 	assert.match(query("monitors", { ...unobserved, env }), /No recorded MonitorList observation in this selection\./);
 	assert.match(report(unobserved), /No recorded MonitorList observation in this selection\./);
 
-	const recordFiles = readdirSync(l.records, { recursive: true }).filter((path) => path.endsWith(".jsonl"));
+	const recordFiles = readdirSync(l.records, { recursive: true, encoding: "utf8" }).filter((path) => path.endsWith(".jsonl"));
 	assert.equal(recordFiles.length, 3);
 	for (const output of [html, alpha, allProjects, readFileSync(l.checkpoint, "utf8"), readFileSync(l.days, "utf8"), ...recordFiles.map((path) => readFileSync(join(l.records, path), "utf8"))]) {
 		assert.ok(!output.includes(SECRET) && !output.includes(SECRET_TOKEN));

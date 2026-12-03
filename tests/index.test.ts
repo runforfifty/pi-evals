@@ -101,7 +101,8 @@ test("live records fill an uncovered session and join with a legacy monitor summ
 	backfill.ask.calls = 1;
 	backfill.ask.sources = { unknown: 1 };
 	// On-disk summary from the previous extractor: totals but no identity or reliable outcomes.
-	backfill.monitors = { started: 2, finished: 1, statuses: { completed: 1 }, durSum: 0, durN: 0 } as typeof backfill.monitors;
+	// A previously serialized checkpoint lacks the new evidence counters.
+	backfill.monitors = { started: 2, finished: 1, statuses: { completed: 1 }, durSum: 0, durN: 0 } as unknown as typeof backfill.monitors;
 	const merged = overlayLive({ "2026-11-26": backfill }, live)["2026-11-26"];
 	assert.deepEqual(merged.ask.sources, { unknown: 0, remote: 1 });
 	assert.equal(merged.ask.calls, 1, "the call is not counted twice");
