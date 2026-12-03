@@ -11,8 +11,9 @@ import { type Change, versionAt } from "../changes.ts";
 import type { Layout } from "../paths.ts";
 import { type EvalRecord, NAMES, record, spanId } from "../schema.ts";
 import { linkMoves, type MoveRecord } from "./moves.ts";
-import { type Car, type LedgerEvent, readCars, readLedger, readThreads, type Thread } from "./sb.ts";
+import { type Car, type LedgerEvent, readCars, readLedger, readThreads, type Thread, waitSignal } from "./sb.ts";
 import type { Gap, ItemRaw, SessionWork, StallKind } from "./track.ts";
+import { collectWaits, type WaitDay } from "./waits.ts";
 
 export const ANCHORLOOP = ["pi-anchorloop", "pi-aaaav", "aaaav"];
 export type CloseKind = "review_done" | "landed" | "wrap" | "evidence" | "unproven" | "deleted" | "handoff" | "orphaned_move" | "open";
@@ -62,8 +63,8 @@ export interface WorkItem {
 	lines?: number;
 	stalls: Stall[];
 	stallMs: Partial<Record<StallKind, number>>;
-	/** For an item still open when its session file ends: since when it waits, and on what. */
-	open?: { since: string; kind: StallKind | "working"; on?: string };
+	/** For an item still in progress at extract: its last observed stop (or activity), not a live status. */
+	open?: { since: string; kind: StallKind | "working" | "idle"; on?: string };
 	lastActivity: string;
 }
 
@@ -73,6 +74,8 @@ export interface ItemsFile {
 	items: WorkItem[];
 	/** Source-side transfers, separate from the final state of the item. Absent in older indexes. */
 	moves?: MoveRecord[];
+	/** Session-level observations, separate from per-item durations. Absent in older indexes. */
+	waits?: WaitDay[];
 	/** Main cost outside every item window, per session (for the attribution card). */
 	sessions: { id: string; project: string; last: string; unattributed: number }[];
 }
@@ -179,13 +182,17 @@ function refineGap(gap: Gap, events: LedgerEvent[] | undefined): { kind: StallKi
 function openWait(events: LedgerEvent[] | undefined): { kind: StallKind; on?: string } | undefined {
 	if (!events?.length) return undefined;
 	const open = new Map<string, { kind: StallKind; on?: string }>();
-	const pairs: Record<string, [string, StallKind] | undefined> = { wait_raised: ["W", "human"], link_wait_open: ["L", "device"], thread_open: ["T", "child"] };
-	const ends = new Set(["wait_answered", "wait_returned", "wait_parked", "link_wait_done", "thread_close"]);
 	for (const e of events) {
-		const id = e.id ?? "";
-		const open_ = pairs[e.kind];
-		if (open_) open.set(`${open_[0]}:${id}`, { kind: open_[1], on: /^\d+$/.test(id) ? `${open_[0]}${id}` : id || undefined });
-		else if (ends.has(e.kind)) for (const k of [...open.keys()]) if (k.endsWith(`:${id}`)) open.delete(k);
+		const wait = waitSignal(e);
+		if (wait) {
+			open.delete(wait.key);
+			if (wait.start) open.set(wait.key, { kind: wait.kind, on: wait.id });
+		} else if ((e.kind === "thread_open" || e.kind === "thread_close") && e.id) {
+			const id = /^\d+$/.test(e.id) ? `T${e.id}` : e.id;
+			if (!/^T[1-9][0-9]*$/.test(id)) continue;
+			if (e.kind === "thread_open") open.set(id, { kind: "child", on: id });
+			else open.delete(id);
+		}
 	}
 	return [...open.values()].at(-1);
 }
@@ -356,7 +363,7 @@ export function joinWork(options: { summaries: SessionSummary[]; changes: Change
 				const since = work.idleSince ?? end;
 				if (pending.length) open = { since, kind: "child", on: pending.at(-1) };
 				else if (ledgerWait) open = { since, ...ledgerWait };
-				else open = work.idleSince ? { since, kind: "human" } : { since, kind: "working" };
+				else open = { since, kind: work.idleSince ? "idle" : "working" };
 			}
 			const ownerChild = kids?.owner;
 			out.push({
@@ -393,7 +400,7 @@ export function joinWork(options: { summaries: SessionSummary[]; changes: Change
 		}
 	}
 	options.lines?.save();
-	return { v: 1, built: options.now.toISOString(), items: mergeByKey(out), moves: [...links.moves.values()], sessions };
+	return { v: 1, built: options.now.toISOString(), items: mergeByKey(out), moves: [...links.moves.values()], waits: collectWaits(summaries, ledger), sessions };
 }
 
 /** One item per key: a uid or an import carries the same item into another session. */

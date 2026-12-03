@@ -5,6 +5,7 @@
 import type { Filter } from "../model.ts";
 import { CLOSE_KINDS, type CloseKind, type ItemsFile, STALL_KINDS, type WorkItem } from "./join.ts";
 import type { StallKind } from "./track.ts";
+import { summarizeWaits } from "./waits.ts";
 
 /** A group needs at least this many items before the report compares it. */
 export const MIN_ITEMS = 5;
@@ -136,6 +137,7 @@ export function workModel(file: ItemsFile | undefined, filter: Filter) {
 			medianMinutes: roundOrNull(median(costed.map((it) => minutes(it.activeMs))), 1),
 		},
 		closeKinds,
+		waits: summarizeWaits(file.waits, filter),
 		stallMs,
 		activeMs,
 		list: list.map((it) => ({
@@ -167,9 +169,10 @@ export function workModel(file: ItemsFile | undefined, filter: Filter) {
 				session: it.session.slice(0, 13),
 				start: it.start ?? null,
 				since: it.open!.since,
-				kind: it.open!.kind,
+				// Older caches use nameless `human` for any unwoken stop.
+				kind: it.open!.kind === "human" && !/^W[1-9][0-9]*$/.test(it.open!.on ?? "") ? "idle" as const : it.open!.kind,
 				on: it.open!.on ?? null,
-				/** Minutes from the start of the wait to when the items were built (the extract). */
+				/** Minutes from the last observed stop or activity to this extract. */
 				waitMinutes: minutes(Math.max(0, Date.parse(file.built) - Date.parse(it.open!.since))),
 				childCost: round(it.childCost),
 				mainCost: round(it.mainCost),
