@@ -4,8 +4,9 @@
  * results and text are looked at (to recognise a skill path, an Anchor line, a monitor id) and dropped.
  */
 import { basename } from "node:path";
-import { bucketOf, bump, type DayAgg, emptyDay, type SessionSummary } from "../aggregate.ts";
+import { accountMonitors, bucketOf, bump, type DayAgg, emptyDay, type SessionSummary } from "../aggregate.ts";
 import { ERA_START, ProcessTracker } from "../detectors.ts";
+import { monitorExit, type MonitorFact, monitorId, monitorStatus, monitorTime } from "../monitors.ts";
 import { dayOf } from "../paths.ts";
 import { projectKey } from "../project.ts";
 import { type Attrs, type EvalRecord, NAMES, record, safeName, type SkillTrigger, spanId, traceId } from "../schema.ts";
@@ -26,7 +27,7 @@ interface PendingCall {
 	ts: string;
 	trace?: string;
 	skill?: { skill: string; resource?: string };
-	monitor?: boolean;
+	monitorId?: string;
 	role?: string;
 	model?: string;
 	questions?: number;
@@ -55,7 +56,7 @@ export class SessionReader {
 	private trace?: string;
 	private traceUsage?: { rec: EvalRecord; input: number; output: number; cacheRead: number; cacheWrite: number; cost: number; tools: number };
 	private calls = new Map<string, PendingCall>();
-	private monitorStart = new Map<string, string>();
+	private monitorFacts: MonitorFact[] = [];
 	private tracker = new ProcessTracker();
 	private days: Record<string, DayAgg> = {};
 	private spawned: SessionSummary["spawned"] = [];
@@ -224,7 +225,7 @@ export class SessionReader {
 				call.role = safeName(str(args.agent) ?? "default");
 				call.model = safeName(str(args.model) ?? "default");
 			} else if (ASK_TOOLS.has(name)) call.questions = Array.isArray(args.questions) ? args.questions.length : 1;
-			else if (name === "MonitorCreate") call.monitor = true;
+			else if (name === "MonitorStop") call.monitorId = monitorId(args.monitorId);
 			this.calls.set(part.id, call);
 		}
 	}
@@ -286,10 +287,29 @@ export class SessionReader {
 			this.work.pair({ thread: safeName(details.thread), worker: opt(details.worker), reviewer: opt(details.reviewer), item: opt(details.item), at: ts });
 		}
 		if (!isError && name === "boss_wrap") this.work.wrap(ts, details.wrapped === true);
-		if (call?.monitor && !isError) {
-			const monitorId = textOf(message.content).concat(" ", str(details.summary) ?? "").match(/Monitor #(\d+)/)?.[1];
-			day.monitors.started += 1;
-			if (monitorId) this.monitorStart.set(monitorId, ts);
+		if (!isError && details.tone !== "error" && (name === "MonitorCreate" || name === "MonitorStop")) {
+			const at = monitorTime(ts);
+			const from = monitorTime(call?.ts);
+			const summary = str(details.summary) ?? "";
+			const firstLine = textOf(message.content).split("\n", 1)[0];
+			if (at !== undefined && (from === undefined || from <= at)) {
+				if (name === "MonitorCreate") {
+					const created = /^(?:Monitor #(\d+) (?:running|started))(?:$|[ :·])/;
+					const monitor = monitorId(created.exec(summary)?.[1] ?? created.exec(firstLine)?.[1]);
+					// Older success results may have no parseable ID, but a reported rollback isn't a start receipt.
+					if (!/not started|setup rolled back/.test(summary)) this.monitorFacts.push({ kind: "create", id: monitor, at, from, key: id ? spanId(this.sessionId, id) : undefined });
+				} else {
+					const stopped = /^Monitor #(\d+) stopped$/;
+					const prior = /^Monitor #(\d+) (?:was already |already |is not running \(status: )(completed|error|stopped)(?:$|[; ·)])/;
+					const explicit = stopped.exec(summary) ?? stopped.exec(firstLine);
+					const existing = prior.exec(summary) ?? prior.exec(firstLine);
+					const monitor = monitorId((explicit ?? existing)?.[1]);
+					const status = explicit ? "stopped" : monitorStatus(existing?.[2]);
+					if (monitor && status && (!call?.monitorId || call.monitorId === monitor)) {
+						this.monitorFacts.push({ kind: explicit ? "stop" : "prior", id: monitor, at, from, status, trace: this.trace });
+					}
+				}
+			}
 		}
 		this.emit(
 			record({
@@ -337,30 +357,20 @@ export class SessionReader {
 			const details = obj(entry.details);
 			if (details.deliveryGroup !== "monitor-terminal") return;
 			const outcome = obj(details.monitorOutcome);
-			const monitorId = str(outcome.monitorId) ?? str(details.monitorId);
-			const started = monitorId ? this.monitorStart.get(monitorId) : undefined;
-			const duration = started ? Date.parse(ts) - Date.parse(started) : undefined;
-			if (monitorId) this.monitorStart.delete(monitorId);
-			const status = safeName(str(outcome.status) ?? "unknown");
-			const day = this.day(ts);
-			day.monitors.finished += 1;
-			bump(day.monitors.statuses, status);
-			if (duration !== undefined) {
-				day.monitors.durSum += duration;
-				day.monitors.durN += 1;
+			const exit = monitorExit(outcome.exitCode);
+			const status = monitorStatus(outcome.status, exit);
+			const at = monitorTime(ts);
+			const queuedAt = monitorTime(details.timestamp);
+			const embeddedId = monitorId(outcome.monitorId);
+			const receiptId = monitorId(details.monitorId);
+			const id = embeddedId && receiptId && embeddedId !== receiptId ? undefined : embeddedId ?? receiptId;
+			if (status && at !== undefined) {
+				this.monitorFacts.push({
+					kind: "wake", id, at, status, exit, trace: this.trace,
+					queuedAt: queuedAt !== undefined && queuedAt <= at ? queuedAt : undefined,
+					outputLines: monitorExit(outcome.outputLines),
+				});
 			}
-			this.emit(
-				record({
-					name: NAMES.monitor,
-					kind: "span",
-					ts: started ?? ts,
-					end_ts: ts,
-					duration_ms: duration,
-					source: "backfill",
-					trace_id: this.trace,
-					attrs: { ...this.base(), "pi.monitor.id": monitorId, "pi.monitor.status": status, "pi.monitor.exit_code": typeof outcome.exitCode === "number" ? outcome.exitCode : undefined, "pi.monitor.output_lines": num(outcome.outputLines) },
-				}),
-			);
 		}
 	}
 
@@ -382,9 +392,30 @@ export class SessionReader {
 		);
 	}
 
+	private finishMonitors() {
+		for (const fact of this.monitorFacts) {
+			const day = this.day(new Date(fact.at).toISOString());
+			(day.monitors.facts ??= []).push(fact);
+		}
+		for (const { fact, status, duration } of accountMonitors(this.days, this.monitorFacts)) {
+			const observed = fact.queuedAt ?? fact.at;
+			this.emit(record({
+				name: NAMES.monitor,
+				kind: fact.kind === "prior" ? "event" : "span",
+				ts: new Date(observed - (duration ?? 0)).toISOString(),
+				end_ts: fact.kind === "prior" ? undefined : new Date(observed).toISOString(),
+				duration_ms: duration,
+				source: "backfill",
+				trace_id: fact.trace,
+				attrs: { ...this.base(), "pi.monitor.id": fact.id, "pi.monitor.status": status, "pi.monitor.exit_code": status === "unknown" ? undefined : fact.exit, "pi.monitor.output_lines": fact.outputLines },
+			}));
+		}
+	}
+
 	/** Ends the session: closes the open trace, runs the detectors, and returns the summary and offered skills. */
 	finish(): { summary: SessionSummary; catalog?: string[] } {
 		this.closeTrace();
+		this.finishMonitors();
 		const startDay = this.day(this.start);
 		startDay.sessions += 1;
 		if (this.logicalId) startDay.subagentSessions += 1;

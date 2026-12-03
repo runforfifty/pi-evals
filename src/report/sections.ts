@@ -79,11 +79,12 @@ export function sections(m: ReportModel, lang: Lang, cards: ReturnType<typeof co
 		"monitors",
 		L("Background jobs", "背景工作"),
 		meta.monitor_outcomes.meaning[lang],
-		`<p>${L("Started", "啟動")} ${num(mon.started)}　／　${L("Ending recorded", "有結束紀錄")} ${num(mon.finished)}　／　${
-			label("monitor_duration_ms")
-		} ${duration(mon.avgMs)}（${num(mon.durationN)}）</p>${
+		`<p>${L("Starts recorded", "有啟動紀錄")} ${num(mon.started)}　／　${L("Endings recorded", "有結束紀錄")} ${num(mon.finished)}　／　${
+			L("Starts with outcome unknown", "啟動後結果不明")
+		} ${num(mon.unknownOutcomes)}　／　${L("Unresolved ending records", "無法辨識的結束紀錄")} ${num(mon.unresolvedRecords)}</p>
+		<p>${label("monitor_duration_ms")} ${duration(mon.avgMs)}（${num(mon.durationN)}）</p>${
 			T([L("Outcome", "結果"), L("Count", "次數")], entries(mon.statuses))
-		}<p class="muted">${esc(meta.monitor_outcomes.howComputed[lang])}</p>`,
+		}<p class="muted">${esc(meta.monitor_outcomes.howComputed[lang])} ${esc(meta.monitor_duration_ms.howComputed[lang])}</p>`,
 	);
 	const sub = section(
 		"subagents",

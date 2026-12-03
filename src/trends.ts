@@ -38,7 +38,7 @@ function week(index: DaysIndex, rows: ReturnType<typeof recentDays>) {
 			add(total, count);
 			packages.set(owner, total);
 		}
-		if (agg) add(monitors, { errors: agg.monitors.statuses.error ?? 0, calls: agg.monitors.finished });
+		if (agg?.monitors.unknownOutcomes !== undefined) add(monitors, { errors: agg.monitors.statuses.error ?? 0, calls: agg.monitors.finished });
 	}
 	return { packages, monitors };
 }
