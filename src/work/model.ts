@@ -5,6 +5,7 @@
 import type { Filter } from "../model.ts";
 import { CLOSE_KINDS, type CloseKind, type ItemsFile, STALL_KINDS, type WorkItem } from "./join.ts";
 import type { StallKind } from "./track.ts";
+import { summarizeWaits } from "./waits.ts";
 
 /** A group needs at least this many items before the report compares it. */
 export const MIN_ITEMS = 5;
@@ -136,6 +137,7 @@ export function workModel(file: ItemsFile | undefined, filter: Filter) {
 			medianMinutes: roundOrNull(median(costed.map((it) => minutes(it.activeMs))), 1),
 		},
 		closeKinds,
+		waits: summarizeWaits(file.waits, filter),
 		stallMs,
 		activeMs,
 		list: list.map((it) => ({
@@ -159,21 +161,26 @@ export function workModel(file: ItemsFile | undefined, filter: Filter) {
 			.filter((it) => it.status === "in_progress" && it.open)
 			.sort((a, b) => b.lastActivity.localeCompare(a.lastActivity))
 			.slice(0, OPEN_MAX)
-			.map((it) => ({
-				key: it.key,
-				title: it.title,
-				owner: it.owner ?? null,
-				project: it.project,
-				session: it.session.slice(0, 13),
-				start: it.start ?? null,
-				since: it.open!.since,
-				kind: it.open!.kind,
-				on: it.open!.on ?? null,
-				/** Minutes from the start of the wait to when the items were built (the extract). */
-				waitMinutes: minutes(Math.max(0, Date.parse(file.built) - Date.parse(it.open!.since))),
-				childCost: round(it.childCost),
-				mainCost: round(it.mainCost),
-			})),
+			.map((it) => {
+				const { since, kind: cachedKind, on } = it.open!;
+				// Older caches use `human` both for W cards and for unwoken stops with no known reason.
+				const kind = cachedKind === "human" ? (/^W[1-9][0-9]*$/.test(on ?? "") ? "tower" : "idle") : cachedKind;
+				return {
+					key: it.key,
+					title: it.title,
+					owner: it.owner ?? null,
+					project: it.project,
+					session: it.session.slice(0, 13),
+					start: it.start ?? null,
+					since,
+					kind,
+					on: kind === "idle" ? null : (on ?? null),
+					/** Minutes from the last observed stop or activity to this extract. */
+					waitMinutes: minutes(Math.max(0, Date.parse(file.built) - Date.parse(since))),
+					childCost: round(it.childCost),
+					mainCost: round(it.mainCost),
+				};
+			}),
 		compare: compare(done.filter((it) => it.activeMs > 0)),
 		minItems: MIN_ITEMS,
 	};

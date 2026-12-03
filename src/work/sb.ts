@@ -9,7 +9,9 @@ import { safeName } from "../schema.ts";
 type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj => (v && typeof v === "object" ? (v as Obj) : {});
 const str = (v: unknown) => (typeof v === "string" ? v : undefined);
-const iso = (ms: unknown) => (typeof ms === "number" && Number.isFinite(ms) ? new Date(ms).toISOString() : undefined);
+const iso = (ms: unknown) => (typeof ms === "number" && Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString() : undefined);
+// Same alphabet as Straw Boss's ledger writer. A redacted value is not an identity.
+const ledgerId = (v: unknown) => (typeof v === "string" && /^[A-Za-z0-9_.:#@+=|-]{1,160}$/.test(v) && v !== "redacted" ? v : undefined);
 
 export interface Thread {
 	id: string;
@@ -37,10 +39,29 @@ export interface LedgerEvent {
 	at: string;
 	kind: string;
 	id?: string;
-	session?: string;
+	session: string;
+	workspace?: string;
 	why?: string;
 	item?: string;
 	by?: string;
+}
+
+// W events cover both boss cards and agent waits; v1 does not record the audience.
+const WAIT_EVENTS = new Map<string, { kind: "tower" | "device"; start: boolean }>([
+	["wait_raised", { kind: "tower", start: true }],
+	...["wait_answered", "wait_closed", "wait_parked", "wait_returned"].map((e) => [e, { kind: "tower", start: false }] as const),
+	["link_wait_open", { kind: "device", start: true }],
+	["link_wait_done", { kind: "device", start: false }],
+]);
+
+/** Wait IDs are allocated per workspace, separately for boss cards and link waits. */
+export function waitSignal(e: LedgerEvent) {
+	const event = WAIT_EVENTS.get(e.kind);
+	if (!event || !e.workspace || !e.id) return undefined;
+	const prefix = event.kind === "tower" ? "W" : "L";
+	const id = /^[1-9][0-9]*$/.test(e.id) ? `${prefix}${e.id}` : e.id;
+	if (!id.startsWith(prefix) || !/^[1-9][0-9]*$/.test(id.slice(1))) return undefined;
+	return { ...event, id, key: JSON.stringify([event.kind, e.workspace, id]) };
 }
 
 function readJson(file: string): unknown {
@@ -144,13 +165,13 @@ export function readLedger(sbDir: string): Map<string, LedgerEvent[]> {
 	for (const name of list(dir).filter((n) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(n)).sort()) {
 		for (const row of readLines(join(dir, name))) {
 			const at = iso(row.at);
-			const session = str(row.session);
+			const session = ledgerId(row.session);
 			if (!at || !session || row.v !== 1) continue;
 			const opt = (v: unknown) => (str(v) ? safeName(v) : undefined);
-			const event: LedgerEvent = { at, kind: safeName(str(row.kind) ?? "unknown"), id: opt(row.id), session: safeName(session), why: opt(row.why), item: opt(row.item), by: opt(row.by) };
-			const bucket = out.get(event.session!) ?? [];
+			const event: LedgerEvent = { at, kind: safeName(str(row.kind) ?? "unknown"), id: ledgerId(row.id), session, workspace: ledgerId(row.workspace), why: opt(row.why), item: opt(row.item), by: opt(row.by) };
+			const bucket = out.get(session) ?? [];
 			bucket.push(event);
-			out.set(event.session!, bucket);
+			out.set(session, bucket);
 		}
 	}
 	for (const events of out.values()) events.sort((a, b) => a.at.localeCompare(b.at));
