@@ -37,8 +37,8 @@ export interface Group {
 }
 
 export interface Verdict {
-	/** `few`: a compared group has fewer than MIN_ITEMS; `same`: medians within 20%; `cheaper`: `a` costs less than `b`. */
-	kind: "few" | "same" | "cheaper" | "single";
+	/** `no-positive-cost`: a compared group lacks a positive recorded median; `few`: fewer than MIN_ITEMS. */
+	kind: "few" | "no-positive-cost" | "same" | "cheaper" | "single";
 	a?: string;
 	b?: string;
 	/** How much less `a` costs than `b`, as a share of `b`. */
@@ -59,11 +59,13 @@ function verdictOf(groups: Group[], pick: (g: Group) => number | null, count: (g
 	if (usable.length < 2) return { kind: "single", a: usable[0]?.value };
 	const [x, y] = usable;
 	if (count(x) < MIN_ITEMS || count(y) < MIN_ITEMS) return { kind: "few", a: x.value, b: y.value };
-	const mx = pick(x) ?? 0;
-	const my = pick(y) ?? 0;
+	const mx = pick(x);
+	const my = pick(y);
+	// Zero in the work index may mean missing cost telemetry, not free work.
+	if (mx === null || my === null || !(mx > 0 && my > 0)) return { kind: "no-positive-cost", a: x.value, b: y.value };
 	const [lo, hi] = mx <= my ? [x, y] : [y, x];
-	const by = Math.max(mx, my) ? (Math.max(mx, my) - Math.min(mx, my)) / Math.max(mx, my) : 0;
-	return by < SAME_WITHIN ? { kind: "same", a: x.value, b: y.value, by: round(by, 3) } : { kind: "cheaper", a: lo.value, b: hi.value, by: round(by, 3) };
+	const by = (Math.max(mx, my) - Math.min(mx, my)) / Math.max(mx, my);
+	return by < SAME_WITHIN ? { kind: "same", a: x.value, b: y.value, by } : { kind: "cheaper", a: lo.value, b: hi.value, by };
 }
 
 function compare(items: WorkItem[]): Comparison[] {
@@ -82,13 +84,20 @@ function compare(items: WorkItem[]): Comparison[] {
 			const groups: Group[] = [...by]
 				.map(([value, list]) => {
 					const sized = list.filter((it) => it.lines);
-					const per = median(sized.map((it) => (100 * total(it)) / (it.lines as number)));
-					const med = median(list.map(total));
-					return { value, n: list.length, median: med === null ? null : round(med), nLines: sized.length, per100: per === null ? null : round(per) };
+					return {
+						value, n: list.length, median: median(list.map(total)), nLines: sized.length,
+						per100: median(sized.map((it) => (100 * total(it)) / (it.lines as number))),
+					};
 				})
 				.sort((a, b) => b.n - a.n)
 				.slice(0, 4);
-			out.push({ dimension, kind, groups, verdict: verdictOf(groups, (g) => g.median, (g) => g.n), verdictLines: verdictOf(groups, (g) => g.per100, (g) => g.nLines) });
+			// Keep the raw medians for verdicts: rounding to cents can turn positive evidence into zero.
+			out.push({
+				dimension, kind,
+				groups: groups.map(g => ({ ...g, median: roundOrNull(g.median), per100: roundOrNull(g.per100) })),
+				verdict: verdictOf(groups, (g) => g.median, (g) => g.n),
+				verdictLines: verdictOf(groups, (g) => g.per100, (g) => g.nLines),
+			});
 		}
 	}
 	return out;
