@@ -229,12 +229,16 @@ test("the comparison says plainly when there are too few items, and compares onl
 	assert.equal(byModel.verdict.kind, "few");
 	assert.match(verdictText(byModel, byModel.verdict, (_en, zh) => zh), /^件數太少，還看不出來/);
 	assert.ok(!byModel.groups.some((g) => g.value === "self-model"), "self items are compared only with self items");
-	const many = [...Array(6).keys()].flatMap((i) => [item(10 + i, "a", 1), item(20 + i, "b", 4)]);
-	const enough = workModel({ v: 1, built: t(100), items: many, sessions: [] }, {})!.compare.find((c) => c.dimension === "model")!;
-	assert.deepEqual(enough.verdict, { kind: "cheaper", a: "a", b: "b", by: 0.75 });
+	const many = [...Array(6).keys()].flatMap((i) => [
+		{ ...item(10 + i, "a", 1), anchorloop: "v1", lines: i < 5 ? 25 : undefined },
+		{ ...item(20 + i, "b", 4), anchorloop: "v2", lines: i < 5 ? 100 : undefined },
+	]);
+	const enough = workModel({ v: 1, built: t(100), items: many, sessions: [] }, {})!;
+	const model = enough.compare.find((c) => c.dimension === "model")!;
+	assert.deepEqual(model.verdict, { kind: "no-comparable-cost-basis", a: "a", b: "b" });
+	assert.deepEqual(model.verdictLines, model.verdict);
 	const { itemsFinding } = await import("../src/work/query.ts");
-	const split = { ...enough, groups: enough.groups.map(g => ({ ...g, nLines: 5 })), verdictLines: { kind: "same" as const, a: "a", b: "b" } };
-	assert.match(itemsFinding({ ...m!, compare: [split] })!, /per item.*6 vs 6.*per 100 changed lines.*5 vs 5.*item sizes.*which is cheaper/i);
+	assert.match(itemsFinding(enough)!, /by anchorloop:.*per item.*6 vs 6.*per 100 changed lines.*5 vs 5.*item sizes.*which is cheaper/i);
 });
 
 test("the items query view and its findings line stay small and say when items are too few", async () => {

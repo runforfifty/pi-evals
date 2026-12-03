@@ -41,10 +41,12 @@ export function workSection(m: ReportModel, lang: Lang, cards: { attribution: st
 	const compare = w.compare.length
 		? w.compare
 			.map(
-				(c) =>
-					`<article class="panel"><h3>${esc(kinds[c.kind])}　／　${L("by", "依")}${esc(dims[c.dimension])}</h3><div class="scroll"><table><thead><tr><th scope="col">${esc(dims[c.dimension])}</th><th scope="col">${L("Items", "件數")}</th><th scope="col">${L("Median per item", "每件中位數")}</th><th scope="col">${L("Per 100 lines (items)", "每百行（件數）")}</th></tr></thead><tbody>${
+				(c) => {
+					const difference = c.verdict.kind === "cheaper" || c.verdictLines.kind === "cheaper";
+					return `<article class="panel"><h3>${esc(kinds[c.kind])}　／　${L("by", "依")}${esc(dims[c.dimension])}</h3><div class="scroll"><table><thead><tr><th scope="col">${esc(dims[c.dimension])}</th><th scope="col">${L("Items", "件數")}</th><th scope="col">${L("Median recorded USD per item", "每件記錄的美元花費中位數")}</th><th scope="col">${L("Median recorded USD per 100 changed lines (items)", "每改百行記錄的美元花費中位數（件數）")}</th></tr></thead><tbody>${
 						c.groups.map((g) => `<tr><td>${esc(g.value)}</td><td>${num(g.n)}</td><td>${usd(g.median)}</td><td>${g.per100 === null ? "—" : `${usd(g.per100)}（${num(g.nLines)}）`}</td></tr>`).join("")
-					}</tbody></table></div><p class="verdict">${esc(comparisonText(c, L))} ${L("This is a difference, not its cause.", "這是差異，不是原因。")}</p></article>`,
+					}</tbody></table></div><p class="verdict">${esc(comparisonText(c, L))}${difference ? L(" This is a difference, not its cause.", "這是差異，不是原因。") : ""}</p></article>`;
+				},
 			)
 			.join("")
 		: `<p class="muted">${L("No finished items to compare.", "沒有可比較的已完成工作。")}</p>`;
