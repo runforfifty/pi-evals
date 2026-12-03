@@ -317,7 +317,9 @@ export class SessionReader {
 					const created = /^(?:Monitor #(\d+) (?:running|started))(?:$|[ :·])/;
 					const monitor = monitorId(created.exec(summary)?.[1] ?? created.exec(firstLine)?.[1]);
 					// Older success results may have no parseable ID, but a reported rollback isn't a start receipt.
-					if (!/not started|setup rolled back/.test(summary)) this.monitorFacts.push({ kind: "create", id: monitor, at, from, key: id ? spanId(this.sessionId, id) : undefined });
+					if (summary !== "Monitor was not started" && !/^Monitor #\d+ setup rolled back$/.test(summary)) {
+						this.monitorFacts.push({ kind: "create", id: monitor, at, from, key: id ? spanId(this.sessionId, id) : undefined });
+					}
 				} else {
 					const stopped = /^Monitor #(\d+) stopped$/;
 					const prior = /^Monitor #(\d+) (?:was already |already |is not running \(status: )(completed|error|stopped)(?:$|[; ·)])/;
@@ -381,6 +383,8 @@ export class SessionReader {
 			const status = monitorStatus(outcome.status, exit);
 			const at = monitorTime(ts);
 			const queuedAt = monitorTime(details.timestamp);
+			const trigger = obj(details.trigger);
+			const oneShot = details.recurring === false && trigger.type === "event" && (trigger.source === "monitor:done" || trigger.source === "monitor:timeout");
 			const embeddedId = monitorId(outcome.monitorId);
 			const receiptId = monitorId(details.monitorId);
 			const id = embeddedId && receiptId && embeddedId !== receiptId ? undefined : embeddedId ?? receiptId;
@@ -388,6 +392,7 @@ export class SessionReader {
 				this.monitorFacts.push({
 					kind: "wake", id, at, status, exit, trace: this.trace,
 					queuedAt: queuedAt !== undefined && queuedAt <= at ? queuedAt : undefined,
+					wakeLoopId: oneShot ? monitorId(details.loopId) : undefined,
 					outputLines: monitorExit(outcome.outputLines),
 				});
 			}

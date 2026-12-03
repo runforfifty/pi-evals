@@ -12,8 +12,10 @@ const create = (t: number, id?: number) => [
 	assistant(at(t), [call(`create-${t}`, "MonitorCreate", { command: SECRET })]),
 	result(at(t + 1), `create-${t}`, "MonitorCreate", { details: { kind: "monitor", action: "create", tone: "success", summary: id == null ? SECRET : `Monitor #${id} running · ${SECRET}` } }),
 ];
-const wake = (t: number, id?: number, status?: string, queuedAt?: number, exitCode?: number) => customMessage(at(t), "pi-loop-monitor", SECRET, {
+const wake = (t: number, id?: number, status?: string, queuedAt?: number, exitCode?: number, loopId?: string) => customMessage(at(t), "pi-loop-monitor", SECRET, {
 	deliveryGroup: "monitor-terminal",
+	loopId,
+	recurring: loopId === undefined ? undefined : false,
 	trigger: { type: "event", source: status === "stopped" || !status ? "monitor:timeout" : "monitor:done" },
 	timestamp: queuedAt === undefined ? undefined : Date.parse(at(queuedAt)),
 	monitorOutcome: { monitorId: id, status, exitCode, reportedOutcome: { status: "completed", message: SECRET_TOKEN } },
@@ -91,6 +93,43 @@ test("distinct terminal observations can resolve reused IDs even without live ep
 		const { started, finished, unknownOutcomes, unresolvedRecords } = transcript(...entries).summary.days[DAY].monitors;
 		assert.deepEqual({ started, finished, unknownOutcomes, unresolvedRecords }, expected);
 	}
+});
+
+test("distinct one-shot wakes can end two same-outcome reused IDs without a restart marker", () => {
+	const { summary, records } = transcript(
+		...create(1, 1), wake(6, 1, "completed", 5, 0, "17"),
+		...create(11, 1), wake(16, 1, "completed", 15, 0, "18"),
+		wake(17, 1, "completed", 15, 0, "18"),
+		wake(18, 1, "completed", 5, 0, "17"),
+	);
+	assert.equal(records.filter((r) => r.name === NAMES.monitor).length, 2);
+	for (const days of [summary.days, overlayLive(summary.days, [live(5, 1, "completed", 1.5)]), overlayLive(summary.days, [live(15, 1, "completed", 11.5)])]) {
+		const { started, finished, unknownOutcomes, unresolvedRecords, statuses } = days[DAY].monitors;
+		assert.deepEqual({ started, finished, unknownOutcomes, unresolvedRecords, statuses }, { started: 2, finished: 2, unknownOutcomes: 0, unresolvedRecords: 0, statuses: { completed: 2 } });
+	}
+});
+
+test("a matching loop ID or late first delivery does not prove a second same-outcome ending", () => {
+	for (const [firstDelivery, secondLoopId] of [[6, "17"], [13, "18"]] as const) {
+		const { summary } = transcript(
+			...create(1, 1), ...create(11, 1),
+			wake(firstDelivery, 1, "completed", 5, 0, "17"), wake(16, 1, "completed", 15, 0, secondLoopId),
+		);
+		const { started, finished, unknownOutcomes, unresolvedRecords } = summary.days[DAY].monitors;
+		assert.deepEqual({ started, finished, unknownOutcomes, unresolvedRecords }, { started: 2, finished: 1, unknownOutcomes: 1, unresolvedRecords: 1 });
+	}
+});
+
+test("a valid create is not a rollback when its description contains failure wording", () => {
+	const { summary } = transcript(
+		assistant(at(1), [call("description", "MonitorCreate", { command: SECRET })]),
+		result(at(2), "description", "MonitorCreate", { details: { kind: "monitor", action: "create", tone: "success", summary: "Monitor #1 running · Check why service was not started; setup rolled back previously" } }),
+		assistant(at(3), [call("rollback", "MonitorCreate", { command: SECRET })]),
+		result(at(4), "rollback", "MonitorCreate", { details: { kind: "monitor", action: "create", summary: "Monitor #2 setup rolled back" } }),
+		wake(6, 1, "completed", 5, 0),
+	);
+	const { started, finished, unknownOutcomes } = summary.days[DAY].monitors;
+	assert.deepEqual({ started, finished, unknownOutcomes }, { started: 1, finished: 1, unknownOutcomes: 0 });
 });
 
 test("an exact live ending can distinguish the old create from a later incompatible queued wake", () => {

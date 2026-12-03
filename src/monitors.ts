@@ -18,6 +18,7 @@ interface Terminal {
 	status: Status;
 	from?: number;
 	queuedAt?: number;
+	wakeLoopId?: string;
 	duration?: number;
 	exit?: number;
 	outputLines?: number;
@@ -86,8 +87,17 @@ const startsAt = (lifecycle: Lifecycle) => lifecycle.runtimeStart ?? lifecycle.c
 const stoppedAfter = (terminal: Terminal, old: Terminal) => terminal.kind === "stop" && terminal.from !== undefined && when(old) < terminal.from;
 const timedOutcome = (t: Terminal) => t.kind === "live" || (t.kind === "wake" && t.queuedAt !== undefined);
 
-function excludesByOutcome(candidate: Lifecycle, others: Lifecycle[], terminal: Terminal): boolean {
+function excludesClosed(candidate: Lifecycle, others: Lifecycle[], terminal: Terminal): boolean {
 	return candidate.terminals.some((old) => {
+		// Distinct one-shot wakes queued on either side of a new create can both
+		// prove an ending even if the statuses match. Use actual queue timestamps,
+		// and require the first wake to have been delivered before the new create.
+		const queuedAt = terminal.queuedAt;
+		if (old.wakeLoopId && terminal.wakeLoopId && old.wakeLoopId !== terminal.wakeLoopId && old.queuedAt !== undefined && queuedAt !== undefined
+			&& others.some((lifecycle) => {
+				const start = startsAt(lifecycle);
+				return lifecycle.create !== undefined && start !== undefined && old.at < start && start <= queuedAt;
+			})) return true;
 		const closedAt = when(old);
 		// There must be positive evidence that a separate candidate could have started after this one ended.
 		if (!others.some((lifecycle) => (startsAt(lifecycle) ?? -Infinity) > closedAt)) return false;
@@ -184,7 +194,7 @@ export function reconcileMonitors(facts: MonitorFact[], boundaries: number[] = [
 				orphans.set(epoch, lanes);
 				continue;
 			}
-			const matches = candidates.length === 1 ? candidates : candidates.filter((lifecycle) => !excludesByOutcome(lifecycle, candidates, t));
+			const matches = candidates.length === 1 ? candidates : candidates.filter((lifecycle) => !excludesClosed(lifecycle, candidates, t));
 			const match = matches[0];
 			// Without an epoch or a start, different times alone prove neither reuse nor duplication.
 			if (matches.length === 1 && (!lanes.includes(match) || epoch >= 0 || when(match.terminals[0]) === at)) match.terminals.push(t);
