@@ -29,16 +29,16 @@ export function median(values: number[]): number | null {
 export interface Group {
 	value: string;
 	n: number;
-	/** Median cost per item, USD. */
+	/** Median recorded cost per item, USD. */
 	median: number | null;
 	nLines: number;
-	/** Median cost per 100 changed lines, over the items with a line count. */
+	/** Median recorded cost per 100 changed lines, over the items with a line count. */
 	per100: number | null;
 }
 
 export interface Verdict {
-	/** `no-positive-cost`: a compared group lacks a positive recorded median; `few`: fewer than MIN_ITEMS. */
-	kind: "few" | "no-positive-cost" | "same" | "cheaper" | "single";
+	/** `no-positive-cost`: a group lacks a positive recorded median; `no-comparable-cost-basis`: positive model medians lack a shared pricing basis. */
+	kind: "few" | "no-positive-cost" | "no-comparable-cost-basis" | "same" | "cheaper" | "single";
 	a?: string;
 	b?: string;
 	/** How much less `a` costs than `b`, as a share of `b`. */
@@ -54,7 +54,7 @@ export interface Comparison {
 	verdictLines: Verdict;
 }
 
-function verdictOf(groups: Group[], pick: (g: Group) => number | null, count: (g: Group) => number): Verdict {
+function verdictOf(dimension: Comparison["dimension"], groups: Group[], pick: (g: Group) => number | null, count: (g: Group) => number): Verdict {
 	const usable = groups.filter((g) => count(g) > 0).sort((x, y) => count(y) - count(x));
 	if (usable.length < 2) return { kind: "single", a: usable[0]?.value };
 	const [x, y] = usable;
@@ -63,6 +63,8 @@ function verdictOf(groups: Group[], pick: (g: Group) => number | null, count: (g
 	const my = pick(y);
 	// Zero in the work index may mean missing cost telemetry, not free work.
 	if (mx === null || my === null || !(mx > 0 && my > 0)) return { kind: "no-positive-cost", a: x.value, b: y.value };
+	// One model label does not establish a common pricing basis for the recorded main + child total.
+	if (dimension === "model") return { kind: "no-comparable-cost-basis", a: x.value, b: y.value };
 	const [lo, hi] = mx <= my ? [x, y] : [y, x];
 	const by = (Math.max(mx, my) - Math.min(mx, my)) / Math.max(mx, my);
 	return by < SAME_WITHIN ? { kind: "same", a: x.value, b: y.value, by } : { kind: "cheaper", a: lo.value, b: hi.value, by };
@@ -73,7 +75,7 @@ function compare(items: WorkItem[]): Comparison[] {
 	for (const kind of ["delegated", "self"] as const) {
 		const pool = items.filter((it) => it.kind === kind);
 		if (!pool.length) continue;
-		// Model first: a role split mixes kinds of work (planning and building), so it is the weakest like-with-like.
+		// Show the descriptive model panel first; roles can mix kinds of work (planning and building).
 		const dims: Comparison["dimension"][] = kind === "delegated" ? ["model", "anchorloop", "role"] : ["model", "anchorloop"];
 		for (const dimension of dims) {
 			const by = new Map<string, WorkItem[]>();
@@ -95,8 +97,8 @@ function compare(items: WorkItem[]): Comparison[] {
 			out.push({
 				dimension, kind,
 				groups: groups.map(g => ({ ...g, median: roundOrNull(g.median), per100: roundOrNull(g.per100) })),
-				verdict: verdictOf(groups, (g) => g.median, (g) => g.n),
-				verdictLines: verdictOf(groups, (g) => g.per100, (g) => g.nLines),
+				verdict: verdictOf(dimension, groups, (g) => g.median, (g) => g.n),
+				verdictLines: verdictOf(dimension, groups, (g) => g.per100, (g) => g.nLines),
 			});
 		}
 	}
