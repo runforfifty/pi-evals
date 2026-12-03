@@ -81,6 +81,23 @@ interface Lifecycle {
 	terminals: Terminal[];
 }
 
+const startsAt = (lifecycle: Lifecycle) => lifecycle.runtimeStart ?? lifecycle.create?.from ?? lifecycle.create?.at;
+
+function excludesClosed(candidate: Lifecycle, others: Lifecycle[], terminal: Terminal): boolean {
+	return candidate.terminals.some((old) => {
+		const closedAt = when(old);
+		// There must be positive evidence that a separate candidate could have started after this one ended.
+		if (!others.some((lifecycle) => (startsAt(lifecycle) ?? -Infinity) > closedAt)) return false;
+		// A successful stop observed a running monitor when the call began. Prior-status
+		// receipts do not prove it was running and cannot make this distinction.
+		if (terminal.kind === "stop" && terminal.from !== undefined && closedAt < terminal.from) return true;
+		// Two timestamped wakes with mutually exclusive outcomes are not repeats of the same terminal.
+		return terminal.kind === "wake" && old.kind === "wake" && terminal.queuedAt !== undefined && old.queuedAt !== undefined
+			&& old.status !== "finished" && terminal.status !== "finished" && old.status !== terminal.status
+			&& candidate.terminals.every((previous) => previous.status === "finished" || previous.status === old.status);
+	});
+}
+
 export function reconcileMonitors(facts: MonitorFact[], boundaries: number[] = []) {
 	const epochs = [...new Set(boundaries)].sort((a, b) => a - b);
 	const epochOf = (at: number) => epochs.findLastIndex((e) => e <= at);
@@ -149,20 +166,23 @@ export function reconcileMonitors(facts: MonitorFact[], boundaries: number[] = [
 			const at = when(t);
 			const epoch = epochOf(at);
 			// Delivery time is not an occurrence time. An old wake cannot attach to a reused ID.
-			if (t.kind === "wake" && t.queuedAt === undefined && (lifecycles.length > 1 || epoch > 0 || (epoch === 0 && earlierEvidence))) {
+			if (t.kind === "wake" && t.queuedAt === undefined && (lifecycles.length > 1 || orphans.size > 0 || epoch > 0 || (epoch === 0 && earlierEvidence))) {
 				unresolved.push(t);
 				continue;
 			}
-			const matches = lifecycles.filter(({ create: c, runtimeStart }) => {
-				const start = runtimeStart ?? c?.from ?? c?.at;
+			const candidates = lifecycles.filter((lifecycle) => {
+				const start = startsAt(lifecycle);
+				const c = lifecycle.create;
 				return start !== undefined && start <= at && epochOf(start) === epoch && (!c || epochOf(c.at) === epoch);
 			});
-			if (matches.length === 1) matches[0].terminals.push(t);
-			else if (matches.length > 1) unresolved.push(t);
-			else {
+			if (candidates.length) {
+				const matches = candidates.length === 1 ? candidates : candidates.filter((lifecycle) => !excludesClosed(lifecycle, candidates, t));
+				if (matches.length === 1) matches[0].terminals.push(t);
+				else unresolved.push(t);
+			} else {
 				// An ending need not have a create. Without an observed epoch, distinct times
 				// for the same ID are not proof of distinct lifecycles (or of a duplicate).
-				const orphan = orphans.get(epoch) ?? { terminals: [] };
+				const orphan: Lifecycle = orphans.get(epoch) ?? { terminals: [] };
 				if (epoch < 0 && orphan.terminals.length && when(orphan.terminals[0]) !== at) unresolved.push(t);
 				else orphan.terminals.push(t);
 				orphans.set(epoch, orphan);

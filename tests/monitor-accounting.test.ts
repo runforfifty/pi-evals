@@ -82,6 +82,23 @@ test("identical IDs in two observed epochs can both end", () => {
 	assert.deepEqual({ finished, unknownOutcomes, statuses }, { finished: 2, unknownOutcomes: 0, statuses: { completed: 1, error: 1 } });
 });
 
+test("distinct terminal observations can resolve reused IDs even without live epochs", () => {
+	const expected = { started: 2, finished: 2, unknownOutcomes: 0, unresolvedRecords: 0 };
+	for (const entries of [
+		[...create(1, 1), ...stop(4, 1, "stopped"), ...create(11, 1), ...stop(14, 1, "stopped")],
+		[...create(1, 1), wake(6, 1, "completed", 5, 0), ...create(11, 1), wake(16, 1, "error", 15, 1)],
+	]) {
+		const { started, finished, unknownOutcomes, unresolvedRecords } = transcript(...entries).summary.days[DAY].monitors;
+		assert.deepEqual({ started, finished, unknownOutcomes, unresolvedRecords }, expected);
+	}
+});
+
+test("a legacy delivery cannot close a later create when an older orphan could have produced it", () => {
+	const { summary } = transcript(wake(6, 1, "completed", 5, 0), ...create(11, 1), wake(15, 1, "completed"), wake(16, 1, "completed", 5, 0));
+	const { started, finished, unknownOutcomes, unresolvedRecords } = summary.days[DAY].monitors;
+	assert.deepEqual({ started, finished, unknownOutcomes, unresolvedRecords }, { started: 1, finished: 1, unknownOutcomes: 1, unresolvedRecords: 1 });
+});
+
 test("an ID-less outcome or a wake after ambiguous ID reuse does not invent a lifecycle", () => {
 	const { summary } = transcript(...create(1), ...create(3, 2), ...create(5, 2), wake(8, undefined, "completed"), wake(9, 2, "completed", 8));
 	const { started, finished, unknownOutcomes, unresolvedRecords } = summary.days[DAY].monitors;
