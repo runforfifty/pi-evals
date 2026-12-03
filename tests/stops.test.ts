@@ -10,7 +10,7 @@ import { setKnownProjects } from "../src/project.ts";
 import { MAX_BYTES, query } from "../src/query.ts";
 import { stopGroups, stopsView } from "../src/stops-model.ts";
 import { isContinuePrompt, stopRow, StopTracker } from "../src/stops.ts";
-import { assistant, call, customMessage, result, stop, todo, user, writeAgentDir } from "./fixtures.ts";
+import { assistant, call, custom, customMessage, result, stop, todo, user, writeAgentDir } from "./fixtures.ts";
 
 const T0 = Date.parse("2026-12-01T10:00:00.000Z");
 /** Seconds from T0, as an ISO timestamp. */
@@ -81,6 +81,32 @@ test("silent stall: two minutes before a reply or ten inside an ordinary tool; w
 	assert.deepEqual(woken.stalls, { model_silence: 1 }, "a message that starts a turn starts the clock");
 	assert.equal(verdicts([user(t(0), "x"), stop(t(5))]).no_silent_stall.label, "pass");
 	assert.equal(verdicts([]).no_silent_stall.explanation, "no_turn");
+});
+
+test("turn time: idle before the newest of several messages, and after a turn-ending tool result, is left out", () => {
+	// Review F1 repro A: stop, a display-only message at 10m, another at 130m, a reply at 131m.
+	const messages = facts([user(t(0), "x"), stop(t(60)), customMessage(t(600), "memory-observation", "m"), customMessage(t(7800), "subagent_result", "r"), stop(t(7860))]);
+	assert.equal(messages.busyMs, 120_000);
+	// Review F1 repro B: goal_wait ends the turn after its result; the prompt an hour later starts a new one.
+	const waited = facts([user(t(0), "x"), assistant(t(60), [call("g", "goal_wait", {})]), result(t(61), "g", "goal_wait"), custom(t(62), "goal-state", {}), user(t(3661), "y"), stop(t(3720))]);
+	assert.equal(waited.busyMs, 60_000 + 59_000);
+	assert.deepEqual(waited.stalls, {});
+	// A steer right after a result keeps the turn going.
+	assert.equal(facts([user(t(0), "x"), assistant(t(10), [call("r", "read", {})]), result(t(11), "r", "read"), user(t(12), "also y"), stop(t(20))]).busyMs, 19_000);
+});
+
+test("an interrupt or an error on a message with tool calls ends the turn (review F2)", () => {
+	const interrupted = { ...assistant(t(60), [call("b", "bash", { command: "x" })]), message: { ...assistant(t(60), [call("b", "bash", { command: "x" })]).message, stopReason: "aborted" } };
+	const f = facts([user(t(0), "x"), interrupted, user(t(3660), "try again"), stop(t(3720))]);
+	assert.equal(f.interrupts, 1);
+	assert.equal(f.restarts, 1);
+	assert.equal(f.busyMs, 120_000);
+});
+
+test("a parallel batch holding a waiting tool is no stall, whichever result comes first (review F3)", () => {
+	const f = facts([user(t(0), "x"), assistant(t(1), [call("a", "todo", {}), call("b", "subagent", {})]), result(t(1801), "a", "todo"), result(t(1801), "b", "subagent"), stop(t(1805))]);
+	assert.deepEqual(f.stalls, {});
+	assert.equal(f.busyMs, 5_000);
 });
 
 test("loops: three identical calls in a row count once per run; a new prompt starts over", () => {

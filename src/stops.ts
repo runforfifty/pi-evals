@@ -77,6 +77,10 @@ export class StopTracker {
 	private lastEnd: "stop" | "aborted" | "error" | undefined;
 	private tasks: { status?: unknown; waitsOn?: unknown; until?: unknown }[] = [];
 	private calls = new Map<string, string>();
+	/** The current tool batch holds a waiting tool: pi writes a parallel batch's results together when all finish, so none of their gaps is work. */
+	private batchWaits = false;
+	/** The last message was a tool result: a prompt after it found the turn already over (a terminating tool such as goal_wait). */
+	private afterResult = false;
 	private sig: string | undefined;
 	private run = 0;
 	private models = new Map<string, number>();
@@ -93,20 +97,30 @@ export class StopTracker {
 		if (role === "toolResult") {
 			const tool = this.calls.get(String(message.toolCallId)) ?? String(message.toolName ?? "");
 			this.calls.delete(String(message.toolCallId));
-			// A question or a wait for another session is time spent waiting, not working.
-			if (waits(tool)) return;
+			this.afterResult = true;
+			// A question or a wait for another session (or a batch holding one) is time spent waiting, not working.
+			if (this.batchWaits || waits(tool)) return;
 			this.credit(gap);
 			if (gap >= TOOL_SILENCE_MS) this.stall("tool_silence", gap);
 			return;
 		}
 		if (role === "assistant") return this.reply(message, gap);
-		this.credit(gap);
+		if (entry.type === "custom_message") {
+			// At idle, after a result that may have ended the turn, or before any answer: a tentative turn whose clock
+			// starts at the newest message. Mid-turn, the gap since the result is seconds, so little is lost.
+			if (!this.open || this.afterResult || this.tentative) {
+				this.open = true;
+				this.tentative = true;
+				this.pendingMs = 0;
+				this.afterResult = false;
+				return;
+			}
+		}
+		// Bookkeeping after a result that may have ended the turn is not work: it is written at once or after idle time.
+		if (!this.afterResult) this.credit(gap);
 		if (entry.type === "custom" && entry.customType === "todo/v1") {
 			const tasks = obj(entry.data).tasks;
 			if (Array.isArray(tasks)) this.tasks = tasks.map(obj);
-		} else if (entry.type === "custom_message" && !this.open) {
-			this.open = true;
-			this.tentative = true;
 		}
 	}
 
@@ -125,7 +139,12 @@ export class StopTracker {
 		const model = safeName(`${message.provider ?? "?"}/${message.model ?? "?"}`);
 		this.models.set(model, (this.models.get(model) ?? 0) + 1);
 		if (gap >= MODEL_SILENCE_MS) this.stall("model_silence", gap);
-		const calls = Array.isArray(message.content) ? message.content.map(obj).filter((p) => p.type === "toolCall") : [];
+		this.afterResult = false;
+		const reason = message.stopReason;
+		// An interrupt or a provider error ends the turn without running the calls it carries.
+		const ended = reason === "aborted" || reason === "error" || reason === "length";
+		const calls = ended ? [] : Array.isArray(message.content) ? message.content.map(obj).filter((p) => p.type === "toolCall") : [];
+		this.batchWaits = calls.some((call) => waits(String(call.name ?? "")));
 		for (const call of calls) {
 			const name = String(call.name ?? "");
 			if (typeof call.id === "string") this.calls.set(call.id, name);
@@ -139,15 +158,16 @@ export class StopTracker {
 			return;
 		}
 		this.open = false;
-		const reason = message.stopReason;
 		this.lastEnd = reason === "aborted" ? "aborted" : reason === "error" || reason === "length" ? "error" : "stop";
 		if (this.lastEnd === "stop") this.facts.stops += 1;
 		if (this.lastEnd === "aborted") this.facts.interrupts += 1;
 	}
 
 	private prompt(text: string, gap: number) {
-		// A prompt inside a turn (a steer) keeps its time; one after a message alone drops the idle time before it.
-		if (!this.tentative) this.facts.busyMs += gap;
+		// A prompt inside a turn (a steer) keeps its time; one after a message alone, or after a tool result that ended
+		// the turn (goal_wait and other terminating tools), drops the idle time before it.
+		if (!this.tentative && !this.afterResult) this.facts.busyMs += gap;
+		this.afterResult = false;
 		this.tentative = false;
 		this.pendingMs = 0;
 		if (this.lastEnd === "stop") {
