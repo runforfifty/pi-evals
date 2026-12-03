@@ -82,17 +82,18 @@ interface Lifecycle {
 }
 
 const startsAt = (lifecycle: Lifecycle) => lifecycle.runtimeStart ?? lifecycle.create?.from ?? lifecycle.create?.at;
+// A successful stop observed a running monitor when its call began.
+const stoppedAfter = (terminal: Terminal, old: Terminal) => terminal.kind === "stop" && terminal.from !== undefined && when(old) < terminal.from;
+const timedOutcome = (t: Terminal) => t.kind === "live" || (t.kind === "wake" && t.queuedAt !== undefined);
 
 function excludesClosed(candidate: Lifecycle, others: Lifecycle[], terminal: Terminal): boolean {
 	return candidate.terminals.some((old) => {
 		const closedAt = when(old);
 		// There must be positive evidence that a separate candidate could have started after this one ended.
 		if (!others.some((lifecycle) => (startsAt(lifecycle) ?? -Infinity) > closedAt)) return false;
-		// A successful stop observed a running monitor when the call began. Prior-status
-		// receipts do not prove it was running and cannot make this distinction.
-		if (terminal.kind === "stop" && terminal.from !== undefined && closedAt < terminal.from) return true;
-		// Two timestamped wakes with mutually exclusive outcomes are not repeats of the same terminal.
-		return terminal.kind === "wake" && old.kind === "wake" && terminal.queuedAt !== undefined && old.queuedAt !== undefined
+		if (stoppedAfter(terminal, old)) return true;
+		// Two timed observations with mutually exclusive outcomes are not repeats of the same terminal.
+		return timedOutcome(terminal) && timedOutcome(old)
 			&& old.status !== "finished" && terminal.status !== "finished" && old.status !== terminal.status
 			&& candidate.terminals.every((previous) => previous.status === "finished" || previous.status === old.status);
 	});
@@ -161,7 +162,7 @@ export function reconcileMonitors(facts: MonitorFact[], boundaries: number[] = [
 			} else lifecycles.push({ runtimeStart, terminals });
 		}
 
-		const orphans = new Map<number, Lifecycle>();
+		const orphans = new Map<number, Lifecycle[]>();
 		for (const t of other) {
 			const at = when(t);
 			const epoch = epochOf(at);
@@ -180,16 +181,18 @@ export function reconcileMonitors(facts: MonitorFact[], boundaries: number[] = [
 				if (matches.length === 1) matches[0].terminals.push(t);
 				else unresolved.push(t);
 			} else {
-				// An ending need not have a create. Without an observed epoch, distinct times
-				// for the same ID are not proof of distinct lifecycles (or of a duplicate).
-				const orphan: Lifecycle = orphans.get(epoch) ?? { terminals: [] };
-				if (epoch < 0 && orphan.terminals.length && when(orphan.terminals[0]) !== at) unresolved.push(t);
-				else orphan.terminals.push(t);
-				orphans.set(epoch, orphan);
+				// An ending need not have a create. A later successful stop is positive
+				// evidence of another lifecycle if the earlier ones were already terminal.
+				const lanes = orphans.get(epoch) ?? [];
+				const matches = lanes.filter(({ terminals }) => !terminals.some((old) => stoppedAfter(t, old)));
+				if (!matches.length) lanes.push({ terminals: [t] });
+				else if (matches.length === 1 && (epoch >= 0 || when(matches[0].terminals[0]) === at)) matches[0].terminals.push(t);
+				else unresolved.push(t);
+				orphans.set(epoch, lanes);
 			}
 		}
 
-		for (const { create, terminals } of [...lifecycles, ...orphans.values()]) {
+		for (const { create, terminals } of lifecycles.concat([...orphans.values()].flat())) {
 			if (!terminals.length) continue;
 			const fact = terminals.sort((a, b) => rank[a.kind] - rank[b.kind] || when(a) - when(b))[0];
 			const statuses = new Set(terminals.map((t) => t.status).filter((s) => s !== "finished"));

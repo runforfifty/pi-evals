@@ -93,6 +93,18 @@ test("distinct terminal observations can resolve reused IDs even without live ep
 	}
 });
 
+test("an exact live ending can distinguish the old create from a later incompatible queued wake", () => {
+	const { summary } = transcript(...create(1, 1), ...create(11, 1), wake(16, 1, "error", 15, 1));
+	const { started, finished, unknownOutcomes, statuses } = overlayLive(summary.days, [live(5, 1, "completed", 1.5)])[DAY].monitors;
+	assert.deepEqual({ started, finished, unknownOutcomes, statuses }, { started: 2, finished: 2, unknownOutcomes: 0, statuses: { completed: 1, error: 1 } });
+});
+
+test("non-overlapping successful stops are distinct even without recorded creates", () => {
+	const { summary } = transcript(...stop(4, 1, "stopped"), ...stop(14, 1, "stopped"));
+	const { started, finished, unknownOutcomes, statuses } = summary.days[DAY].monitors;
+	assert.deepEqual({ started, finished, unknownOutcomes, statuses }, { started: 0, finished: 2, unknownOutcomes: 0, statuses: { stopped: 2 } });
+});
+
 test("a legacy delivery cannot close a later create when an older orphan could have produced it", () => {
 	const { summary } = transcript(wake(6, 1, "completed", 5, 0), ...create(11, 1), wake(15, 1, "completed"), wake(16, 1, "completed", 5, 0));
 	const { started, finished, unknownOutcomes, unresolvedRecords } = summary.days[DAY].monitors;
