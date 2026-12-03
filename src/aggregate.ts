@@ -1,5 +1,7 @@
 /** Additive per-day aggregates. A session summary holds one per UTC day; the index sums them by day and project. */
 import type { DetectorName, NoticeKind } from "./detectors.ts";
+import { type MonitorFact, reconcileMonitors } from "./monitors.ts";
+import { dayOf } from "./paths.ts";
 import type { Label } from "./schema.ts";
 import type { SessionWork } from "./work/track.ts";
 
@@ -9,6 +11,27 @@ export interface ToolAgg {
 	durSum: number;
 	durN: number;
 }
+
+export interface MonitorSnapshot {
+	/** UTC result time in ISO 8601. */
+	at: string;
+	total: number;
+	running: number;
+}
+
+interface MonitorAgg {
+	started: number;
+	finished: number;
+	statuses: Record<string, number>;
+	durSum: number;
+	durN: number;
+	unknownOutcomes: number;
+	unresolvedRecords: number;
+	/** Session checkpoint only; never merged into the index. */
+	facts?: MonitorFact[];
+}
+
+export const emptyMonitors = (): MonitorAgg => ({ started: 0, finished: 0, statuses: {}, durSum: 0, durN: 0, unknownOutcomes: 0, unresolvedRecords: 0 });
 
 /** Upper bounds (ms) of the ask-user wait buckets; the last bucket is open. */
 export const ASK_BUCKETS = [10_000, 30_000, 60_000, 300_000, 1_800_000];
@@ -24,7 +47,9 @@ export interface DayAgg {
 	skillSessions: Record<string, number>;
 	skillCost: Record<string, number>;
 	ask: { calls: number; cancelled: number; errors: number; durSum: number; durN: number; buckets: number[]; sources: Record<string, number> };
-	monitors: { started: number; finished: number; statuses: Record<string, number>; durSum: number; durN: number };
+	monitors: MonitorAgg;
+	/** Latest MonitorList observation from one session in this bucket, not an additive count. */
+	monitorSnapshot?: MonitorSnapshot;
 	/** Subagent launches by `role|model`. */
 	subagents: Record<string, number>;
 	/** Cost and sessions of subagent sessions by the role their parent gave them (filled when the index links them). */
@@ -49,7 +74,7 @@ export function emptyDay(): DayAgg {
 		skillSessions: {},
 		skillCost: {},
 		ask: { calls: 0, cancelled: 0, errors: 0, durSum: 0, durN: 0, buckets: ASK_BUCKETS.map(() => 0).concat(0), sources: {} },
-		monitors: { started: 0, finished: 0, statuses: {}, durSum: 0, durN: 0 },
+		monitors: emptyMonitors(),
 		subagents: {},
 		subagentCost: {},
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, calls: 0 },
@@ -106,6 +131,7 @@ export function mergeDay(into: DayAgg, from: DayAgg): DayAgg {
 	addCounts(into.skillCost, from.skillCost);
 	mergeAsk(into.ask, from.ask);
 	mergeMonitors(into.monitors, from.monitors);
+	if (from.monitorSnapshot && (!into.monitorSnapshot || from.monitorSnapshot.at > into.monitorSnapshot.at)) into.monitorSnapshot = from.monitorSnapshot;
 	addCounts(into.subagents, from.subagents);
 	addCounts(into.subagentCost, from.subagentCost);
 	for (const key of Object.keys(into.usage) as (keyof DayAgg["usage"])[]) into.usage[key] += from.usage[key];
@@ -129,10 +155,40 @@ export function mergeAsk(into: DayAgg["ask"], from: DayAgg["ask"]) {
 
 export function mergeMonitors(into: DayAgg["monitors"], from: DayAgg["monitors"]) {
 	into.started += from.started;
+	// An interrupted re-extract can still leave old days with only totals. Those
+	// endings may include duplicates and timeout wakes with no terminal outcome.
+	if (from.unknownOutcomes === undefined) {
+		into.unknownOutcomes += from.started;
+		into.unresolvedRecords += from.finished;
+		return;
+	}
 	into.finished += from.finished;
 	into.durSum += from.durSum;
 	into.durN += from.durN;
+	into.unknownOutcomes += from.unknownOutcomes;
+	into.unresolvedRecords += from.unresolvedRecords;
 	addCounts(into.statuses, from.statuses);
+}
+
+export function accountMonitors(days: Record<string, DayAgg>, facts: MonitorFact[], epochs?: number[]) {
+	const at = (ms: number) => (days[dayOf(ms)] ??= emptyDay()).monitors;
+	const { creates, endings, unresolved } = reconcileMonitors(facts, epochs);
+	for (const { fact, outcomeKnown } of creates) {
+		const m = at(fact.at);
+		m.started += 1;
+		if (!outcomeKnown) m.unknownOutcomes += 1;
+	}
+	for (const { fact, status, duration } of endings) {
+		const m = at(fact.queuedAt ?? fact.at);
+		m.finished += 1;
+		bump(m.statuses, status);
+		if (duration !== undefined) {
+			m.durSum += duration;
+			m.durN += 1;
+		}
+	}
+	for (const fact of unresolved) at(fact.at).unresolvedRecords += 1;
+	return endings;
 }
 
 /** One session's derived facts: per-day aggregates plus the session-level fields the index joins on. */

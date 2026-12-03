@@ -87,12 +87,12 @@ test("a human unclear label is left out of agreement and counted on its own", ()
 	assert.equal(m.labels.n, 3);
 });
 
-test("live records fill a session no file covers, and lay monitor endings and answer sources over back-fill", () => {
+test("live records fill an uncovered session and join with a legacy monitor summary and answer sources", () => {
 	const rec = (name: string, ts: string, attrs: Record<string, string | number | boolean>, duration?: number) => record({ name, kind: "span", ts, end_ts: ts, duration_ms: duration, source: "live", attrs: { "session.id": "s", "pi.project": "p", ...attrs } });
 	const live = [
 		rec("pi.session", "2026-11-26T00:00:00.000Z", {}),
 		rec("execute_tool", "2026-11-26T00:00:01.000Z", { "gen_ai.tool.name": "ask_user_question", "pi.ask_user.source": "remote", "pi.ask_user.cancelled": false }, 5000),
-		rec("pi.monitor", "2026-11-26T00:00:09.000Z", { "pi.monitor.status": "error" }, 8000),
+		rec("pi.monitor", "2026-11-26T00:00:09.000Z", { "pi.monitor.id": "1", "pi.monitor.status": "error" }),
 	];
 	const alone = liveSummary(live);
 	assert.equal(alone.days["2026-11-26"].sessions, 1);
@@ -100,12 +100,17 @@ test("live records fill a session no file covers, and lay monitor endings and an
 	const backfill = emptyDay();
 	backfill.ask.calls = 1;
 	backfill.ask.sources = { unknown: 1 };
-	backfill.monitors = { started: 2, finished: 1, statuses: { completed: 1 }, durSum: 0, durN: 0 };
+	// On-disk summary from the previous extractor: totals but no identity or reliable outcomes.
+	// A previously serialized checkpoint lacks the new evidence counters.
+	backfill.monitors = { started: 2, finished: 1, statuses: { completed: 1 }, durSum: 0, durN: 0 } as unknown as typeof backfill.monitors;
 	const merged = overlayLive({ "2026-11-26": backfill }, live)["2026-11-26"];
 	assert.deepEqual(merged.ask.sources, { unknown: 0, remote: 1 });
 	assert.equal(merged.ask.calls, 1, "the call is not counted twice");
 	assert.deepEqual(merged.monitors.statuses, { error: 1 });
 	assert.equal(merged.monitors.started, 2);
+	assert.equal(merged.monitors.finished, 1, "only the live ending is verified");
+	assert.equal(merged.monitors.unknownOutcomes, 2, "cannot attribute it to either legacy start");
+	assert.equal(merged.monitors.unresolvedRecords, 1, "keep the old ending tally as unverified");
 });
 
 test("extract is incremental and coverage counts old files by whether the index holds their current version", async () => {

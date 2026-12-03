@@ -46,7 +46,7 @@ export function findings(m: ReportModel) {
 	else {
 		const p = w.packages[0];
 		lines.push(`${w.start}..${w.end} UTC, earlier week vs later: ${p ? `${p.name === "unknown" ? "tools with no known package" : name(p.name)} errors/calls ${trendPair(p)}` : "no package rise flagged"} → packages`);
-		lines.push(`Same weeks: ${w.monitors ? `failed/finished jobs ${trendPair(w.monitors)}` : "no job error rise flagged"} → monitors`);
+		lines.push(`Same weeks: ${w.monitors ? `errors/recorded job endings ${trendPair(w.monitors)}` : "no job error rise flagged"} → monitors`);
 	}
 	for (const { line, prefix, metric } of extras) {
 		if (Buffer.byteLength(lines.join("\n") + metric) <= 1499) lines[line] = prefix + metric + lines[line].slice(prefix.length);

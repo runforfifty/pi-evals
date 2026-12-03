@@ -14,7 +14,7 @@ export type { Lang } from "./report/format.ts";
 function weeklyPanel(m: ReportModel, L: Words) {
 	const w = m.weekly, p = w?.packages[0];
 	if (!w || (!p && !w.monitors)) return "";
-	const rows = [p && `${p.name === "unknown" ? L("Tools with no known package", "套件不明的工具") : p.name} ${L("errors/calls", "錯誤數/呼叫數")} ${trendPair(p)}`, w.monitors && `${L("Failed/finished jobs", "失敗數/已結束工作數")} ${trendPair(w.monitors)}`];
+	const rows = [p && `${p.name === "unknown" ? L("Tools with no known package", "套件不明的工具") : p.name} ${L("errors/calls", "錯誤數/呼叫數")} ${trendPair(p)}`, w.monitors && `${L("Errors/recorded job endings", "錯誤數/已記錄的工作結束數")} ${trendPair(w.monitors)}`];
 	return `<section class="panel"><h2>${L("Weekly error increases", "每週錯誤比例上升")}</h2><p>${esc(w.start)}–${esc(w.end)} UTC · ${L("Earlier week → later week", "前一週 → 後一週")}</p>${rows.filter(Boolean).map(s => `<p>${esc(s!)}</p>`).join("")}</section>`;
 }
 export function renderHtml(m: ReportModel, lang: Lang = "zh", range: Preset | "custom" = "custom"): string {

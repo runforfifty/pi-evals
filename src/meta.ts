@@ -113,13 +113,13 @@ export const METRICS: Record<string, MetricMeta> = {
 		label: t("Background jobs by outcome", "背景工作結果分布"),
 		meaning: t("How background commands (builds, tests, watchers) ended.", "背景指令（建置、測試、監看）最後怎麼結束。"),
 		goodDirection: "none",
-		howComputed: t("Finished monitors grouped by their final status; older sessions only kept about half of the endings.", "依最終狀態分組的已結束監看；較舊的工作階段大約只留下一半的結束紀錄。"),
+		howComputed: t("Endings may lack a recorded start. An unknown outcome does not mean the job is still running. Unresolved records are not counted as distinct endings.", "有結束紀錄的工作不一定有啟動紀錄。結果不明不代表工作仍在執行；無法辨識的紀錄不計入結束數。"),
 	},
 	monitor_duration_ms: {
-		label: t("Average background job time", "背景工作平均時長"),
-		meaning: t("How long background jobs ran.", "背景工作跑了多久。"),
+		label: t("Average time to ending evidence", "取得結束紀錄的平均時間"),
+		meaning: t("Time from start to the recorded ending or wake.", "從啟動到記錄結束或喚醒的時間。"),
 		goodDirection: "none",
-		howComputed: t("Mean time from start to finish where both are known.", "起訖時間都知道時，從開始到結束的平均時間。"),
+		howComputed: t("Uses live duration when available; otherwise uses time from the create result to the wake, which can include delivery delay. A stop receipt alone does not give a duration.", "優先使用即時記錄的執行時間；否則使用建立結果到喚醒的時間，可能包含傳遞延遲。單憑停止回覆無法得知時長。"),
 	},
 	subagent_launches: {
 		label: t("Subagents launched", "啟動的子代理"),

@@ -6,9 +6,10 @@
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { addLabel, bucketOf, bump, type DayAgg, emptyDay, mergeDay, rowOf, type SessionRow, type SessionSummary } from "./aggregate.ts";
+import { accountMonitors, addLabel, bucketOf, bump, type DayAgg, emptyDay, emptyMonitors, mergeDay, mergeMonitors, rowOf, type SessionRow, type SessionSummary } from "./aggregate.ts";
 import { buildChanges, type Change, versionAt, writeChanges } from "./changes.ts";
 import type { Checkpoint } from "./extract/run.ts";
+import { liveMonitorFacts } from "./monitors.ts";
 import { dayOf, type Layout, type Settings } from "./paths.ts";
 import { type EvalRecord, NAMES, traceId } from "./schema.ts";
 import { liveFiles, readRecords } from "./store.ts";
@@ -84,8 +85,9 @@ export function liveSummary(records: EvalRecord[]): { project: string; start: st
 			bump(day.skillTriggers, String(a["pi.skill.trigger"]));
 			loaded.add(skill);
 		} else if (r.name === NAMES.prompt) dayAgg(days, r.ts).prompts += 1;
-		else if (r.name === NAMES.monitor) addMonitor(dayAgg(days, r.end_ts ?? r.ts), r);
 	}
+	const { facts, epochs } = liveMonitorFacts(records);
+	accountMonitors(days, facts, epochs);
 	const first = dayAgg(days, start);
 	first.sessions += 1;
 	if (records.some((r) => r.name === NAMES.session && r.attrs["pi.session.kind"] === "subagent")) first.subagentSessions += 1;
@@ -106,23 +108,17 @@ function addAsk(day: DayAgg, r: EvalRecord) {
 	}
 }
 
-function addMonitor(day: DayAgg, r: EvalRecord) {
-	day.monitors.finished += 1;
-	bump(day.monitors.statuses, String(r.attrs["pi.monitor.status"] ?? "unknown"));
-	if (typeof r.duration_ms === "number") {
-		day.monitors.durSum += r.duration_ms;
-		day.monitors.durN += 1;
-	}
-}
-
-/** Back-fill days of one session with live-only facts laid over: monitor lifecycles and ask-user answer sources. */
+/** Join one session's live monitor evidence and ask-user answer sources with back-fill. */
 export function overlayLive(days: Record<string, DayAgg>, records: EvalRecord[]): Record<string, DayAgg> {
 	const out: Record<string, DayAgg> = structuredClone(days);
-	const monitors = records.filter((r) => r.name === NAMES.monitor);
-	if (monitors.length) {
-		for (const day of Object.values(out)) day.monitors = { started: day.monitors.started, finished: 0, statuses: {}, durSum: 0, durN: 0 };
-		for (const r of monitors) addMonitor(dayAgg(out, r.end_ts ?? r.ts), r);
+	const { facts: live, epochs } = liveMonitorFacts(records);
+	const transcript = Object.values(out).flatMap((d) => d.monitors.facts ?? []);
+	for (const day of Object.values(out)) {
+		const normalized = emptyMonitors();
+		if (!transcript.length || day.monitors.unknownOutcomes === undefined) mergeMonitors(normalized, day.monitors);
+		day.monitors = normalized;
 	}
+	accountMonitors(out, [...transcript, ...live], epochs);
 	for (const r of records) {
 		const source = r.attrs["pi.ask_user.source"];
 		if (r.name !== NAMES.tool || typeof source !== "string") continue;
