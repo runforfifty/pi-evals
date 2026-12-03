@@ -46,9 +46,10 @@ export interface LedgerEvent {
 	by?: string;
 }
 
-const WAIT_EVENTS = new Map<string, { kind: "human" | "device"; start: boolean }>([
-	["wait_raised", { kind: "human", start: true }],
-	...["wait_answered", "wait_closed", "wait_parked", "wait_returned"].map((e) => [e, { kind: "human", start: false }] as const),
+// W events cover both boss cards and agent waits; v1 does not record the audience.
+const WAIT_EVENTS = new Map<string, { kind: "tower" | "device"; start: boolean }>([
+	["wait_raised", { kind: "tower", start: true }],
+	...["wait_answered", "wait_closed", "wait_parked", "wait_returned"].map((e) => [e, { kind: "tower", start: false }] as const),
 	["link_wait_open", { kind: "device", start: true }],
 	["link_wait_done", { kind: "device", start: false }],
 ]);
@@ -57,7 +58,7 @@ const WAIT_EVENTS = new Map<string, { kind: "human" | "device"; start: boolean }
 export function waitSignal(e: LedgerEvent) {
 	const event = WAIT_EVENTS.get(e.kind);
 	if (!event || !e.workspace || !e.id) return undefined;
-	const prefix = event.kind === "human" ? "W" : "L";
+	const prefix = event.kind === "tower" ? "W" : "L";
 	const id = /^[1-9][0-9]*$/.test(e.id) ? `${prefix}${e.id}` : e.id;
 	if (!id.startsWith(prefix) || !/^[1-9][0-9]*$/.test(id.slice(1))) return undefined;
 	return { ...event, id, key: JSON.stringify([event.kind, e.workspace, id]) };

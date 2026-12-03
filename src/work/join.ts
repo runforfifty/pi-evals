@@ -64,7 +64,7 @@ export interface WorkItem {
 	stalls: Stall[];
 	stallMs: Partial<Record<StallKind, number>>;
 	/** For an item still in progress at extract: its last observed stop (or activity), not a live status. */
-	open?: { since: string; kind: StallKind | "working" | "idle"; on?: string };
+	open?: { since: string; kind: StallKind | "tower" | "working" | "idle"; on?: string };
 	lastActivity: string;
 }
 
@@ -179,9 +179,9 @@ function refineGap(gap: Gap, events: LedgerEvent[] | undefined): { kind: StallKi
 }
 
 /** An open wait in the ledger for this session at its end: a wait card, a link wait, or a review thread. */
-function openWait(events: LedgerEvent[] | undefined): { kind: StallKind; on?: string } | undefined {
+function openWait(events: LedgerEvent[] | undefined): { kind: "tower" | "device" | "child"; on: string } | undefined {
 	if (!events?.length) return undefined;
-	const open = new Map<string, { kind: StallKind; on?: string }>();
+	const open = new Map<string, { kind: "tower" | "device" | "child"; on: string }>();
 	for (const e of events) {
 		const wait = waitSignal(e);
 		if (wait) {

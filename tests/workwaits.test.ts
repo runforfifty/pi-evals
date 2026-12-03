@@ -80,7 +80,7 @@ test("deduplicates a ledger start across concurrent todo clips and a real handof
 	assert.deepEqual(file.items.find((it) => it.session === B)?.sessions, [A, B]);
 	assert.equal(workModel(file, {})!.stallMs.human, 420_000, "per-item durations remain clipped and may overlap");
 	assert.equal(workModel(file, {})!.stallMs.peer, 270_000);
-	assert.deepEqual(counts(file), { human: 1, device: null, idle: 1 });
+	assert.deepEqual(counts(file), { tower: 1, device: null, idle: 1 });
 });
 
 test("validates lifecycle starts and distinguishes kind, workspace and a reused id's start", (test) => {
@@ -94,17 +94,17 @@ test("validates lifecycle starts and distinguishes kind, workspace and a reused 
 		row(130, "wait_raised", "W8", A, null), row(140, "wait_raised", "W8", A, "bad workspace"),
 		{ ...row(145, "wait_raised", "W8"), at: 1e20 }, { ...row(150, "wait_raised", "W8"), v: 2 },
 	]);
-	assert.deepEqual(counts(file), { human: 3, device: 1, idle: 0 });
+	assert.deepEqual(counts(file), { tower: 3, device: 1, idle: 0 });
 });
 
-test("uses inclusive UTC dates and source-session projects rather than the closing todo or terminal event", (test) => {
+test("uses inclusive UTC dates and recorded-session projects rather than the closing todo or terminal event", (test) => {
 	const { file } = fixture(test, moved("receiver"), [row(299, "wait_raised", "W1"), row(300, "wait_answered", "W1"), row(300, "link_wait_open", "L1", B)]);
-	assert.deepEqual(counts(file, { since: DAY_1, until: DAY_1 }), { human: 1, device: null, idle: 0 });
-	assert.deepEqual(counts(file, { since: DAY_2, until: DAY_2 }), { human: 0, device: 1, idle: 1 });
-	assert.deepEqual(counts(file, { project: "demo" }), { human: 1, device: null, idle: 0 });
-	assert.deepEqual(counts(file, { project: "receiver" }), { human: null, device: 1, idle: 1 });
-	assert.deepEqual(counts(file, { project: "no-match" }), { human: null, device: null, idle: null });
-	assert.deepEqual(counts(file, { since: "2026-11-27" }), { human: null, device: null, idle: null });
+	assert.deepEqual(counts(file, { since: DAY_1, until: DAY_1 }), { tower: 1, device: null, idle: 0 });
+	assert.deepEqual(counts(file, { since: DAY_2, until: DAY_2 }), { tower: 0, device: 1, idle: 1 });
+	assert.deepEqual(counts(file, { project: "demo" }), { tower: 1, device: null, idle: 0 });
+	assert.deepEqual(counts(file, { project: "receiver" }), { tower: null, device: 1, idle: 1 });
+	assert.deepEqual(counts(file, { project: "no-match" }), { tower: null, device: null, idle: null });
+	assert.deepEqual(counts(file, { since: "2026-11-27" }), { tower: null, device: null, idle: null });
 });
 
 test("anonymous idle uses raw session and gap boundaries, not wake identity or overlapping tasks", (test) => {
@@ -112,8 +112,8 @@ test("anonymous idle uses raw session and gap boundaries, not wake identity or o
 		assistant(t(490), [call("q", "ask_user_question", {})]), result(t(630), "q", "ask_user_question"),
 		todo(t(650), [task(1, "completed"), task(2, "completed")])];
 	const { file } = fixture(test, [summary(A, entries), summary(B, entries)]);
-	assert.deepEqual(counts(file, { until: DAY_1 }), { human: null, device: null, idle: 2 }, "cross-midnight gaps count on their start day");
-	assert.deepEqual(counts(file, { since: DAY_2 }), { human: null, device: null, idle: 2 }, "question-tool spans do not count as idle");
+	assert.deepEqual(counts(file, { until: DAY_1 }), { tower: null, device: null, idle: 2 }, "cross-midnight gaps count on their start day");
+	assert.deepEqual(counts(file, { since: DAY_2 }), { tower: null, device: null, idle: 2 }, "question-tool spans do not count as idle");
 	assert.equal(workModel(file, {})!.stallMs.human, (160_000 + 140_000) * 4, "both kinds still contribute to existing stall hours");
 });
 
@@ -121,18 +121,42 @@ test("query and HTML show historical starts, anonymous gaps and unmeasured sourc
 	const main = summary(A, [todo(t(0), [task(1, "in_progress")]), stop(t(10)), wake(200), stop(t(210))]);
 	const { file, dir } = fixture(test, [main], [row(205, "wait_raised", "W1"), row(206, "wait_closed", "W1"), row(208, "thread_open", "bad thread")]);
 	const model = workModel(file, {})!;
-	assert.deepEqual(counts(file), { human: 1, device: null, idle: 1 });
+	assert.deepEqual(counts(file), { tower: 1, device: null, idle: 1 });
 	assert.equal(model.open[0].kind, "idle");
 	assert.equal(itemsFinding(model), undefined, "anonymous idle is not a blocker finding");
 	for (const report of [itemsView(model).join("\n"), html(file, dir)]) {
 		assert.match(report, /observed wait starts/i);
-		assert.match(report, /human 1.*device unmeasured/i);
+		assert.match(report, /tower 1.*device unmeasured/i);
 		assert.match(report, /anonymous idle gaps[^\n<]*1/i);
 		assert.match(report, /UTC/);
 		assert.match(report, /idle[^\n<]*reason unknown/i);
 		assert.doesNotMatch(report, /waiting for you|you \(next prompt\)|waiting on you/i);
 	}
 	assert.match(html(file, dir, "zh"), /原因不明/);
+});
+
+test("a W row can name the target of an agent wait, not a person or the raiser", (test) => {
+	const main = summary(B, [todo(t(0), [task(1, "in_progress")]), stop(t(30))], "target");
+	// SB's agent waits and boss cards share this exact v1 payload. It has no `for` field.
+	const { file, dir } = fixture(test, [main], [row(20, "wait_raised", "W3", B)]);
+	const model = workModel(file, { project: "target" })!;
+	assert.equal(model.open[0].kind, "tower");
+	assert.equal(model.open[0].on, "W3");
+	for (const report of [itemsView(model).join("\n"), html(file, dir)]) {
+		assert.match(report, /tower 1.*device unmeasured/i);
+		assert.match(report, /recorded session/i);
+		assert.doesNotMatch(report, /human wait|waiting for you/i);
+	}
+	file.items[0].open!.kind = "human"; // Older extract used `human` for named W rows too.
+	assert.equal(workModel(file, {})!.open[0].kind, "tower");
+});
+
+test("a duplicate start with conflicting recorded projects counts once without guessing the project", (test) => {
+	const start = row(100, "wait_raised", "W1");
+	const { file } = fixture(test, moved("receiver"), [row(10, "thread_open", "T1", B), start, { ...start, session: B }]);
+	assert.equal(workModel(file, {})!.waits.tower, 1);
+	assert.equal(workModel(file, { project: "demo" })!.waits.tower, null);
+	assert.equal(workModel(file, { project: "receiver" })!.waits.tower, null);
 });
 
 test("reads an old cached items index without reporting verified zero or blaming the user", (test) => {
@@ -144,12 +168,12 @@ test("reads an old cached items index without reporting verified zero or blaming
 	mkdirSync(dirname(state.items), { recursive: true });
 	writeFileSync(state.items, JSON.stringify(old));
 	const cached = loadWork(state)!;
-	assert.deepEqual(counts(cached), { human: null, device: null, idle: null });
+	assert.deepEqual(counts(cached), { tower: null, device: null, idle: null });
 	const model = workModel(cached, {})!;
 	assert.equal(model.open[0].kind, "idle");
 	assert.equal(itemsFinding(model), undefined);
 	for (const report of [itemsView(model).join("\n"), html(cached, dir)]) {
-		assert.match(report, /human unmeasured.*device unmeasured/i);
+		assert.match(report, /tower unmeasured.*device unmeasured/i);
 		assert.match(report, /anonymous idle gaps[^\n<]*unmeasured/i);
 		assert.doesNotMatch(report, /waiting for you|you \(next prompt\)|waiting on you/i);
 	}

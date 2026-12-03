@@ -2,12 +2,13 @@ import type { SessionSummary } from "../aggregate.ts";
 import type { Filter } from "../model.ts";
 import { type LedgerEvent, waitSignal } from "./sb.ts";
 
-const KINDS = ["human", "device", "idle"] as const;
+const KINDS = ["tower", "device", "idle"] as const;
 type Kind = typeof KINDS[number];
 
 export interface WaitDay {
 	day: string;
-	project: string;
+	/** Omitted when duplicate records disagree about the project. */
+	project?: string;
 	/** Missing means no supporting observation, not zero. */
 	counts: Partial<Record<Kind, number>>;
 }
@@ -15,14 +16,14 @@ export interface WaitDay {
 /** Count observations before any per-item clipping, copying or merging. The cache needs only daily counts. */
 export function collectWaits(summaries: SessionSummary[], ledger: Map<string, LedgerEvent[]>): WaitDay[] {
 	const byDay = new Map<string, WaitDay>();
-	const row = (day: string, project: string) => {
+	const row = (day: string, project?: string) => {
 		const key = JSON.stringify([day, project]);
 		let r = byDay.get(key);
 		if (!r) byDay.set(key, r = { day, project, counts: {} });
 		return r.counts;
 	};
 	const main = new Map(summaries.filter((s) => s.kind === "interactive").map((s) => [s.sessionId, s]));
-	const starts = new Set<string>();
+	const starts = new Map<string, { day: string; kind: "tower" | "device"; project?: string }>();
 	const noted = new Map<string, string[]>();
 	for (const [session, events] of ledger) {
 		const source = main.get(session);
@@ -33,16 +34,21 @@ export function collectWaits(summaries: SessionSummary[], ledger: Map<string, Le
 			const times = noted.get(session) ?? [];
 			times.push(e.at);
 			noted.set(session, times);
-			// A repeated observation of the same start is still one wait, including across handoffs.
-			const occurrence = JSON.stringify([signal.key, e.at]);
-			if (signal.start && starts.has(occurrence)) continue;
-			const counts = row(e.at.slice(0, 10), source.project);
-			counts[signal.kind] ??= 0;
-			if (signal.start) {
-				starts.add(occurrence);
-				counts[signal.kind] += 1;
+			const day = e.at.slice(0, 10);
+			if (!signal.start) {
+				row(day, source.project)[signal.kind] ??= 0;
+				continue;
 			}
+			// A repeated start is still one wait. If the recorded projects disagree, don't pick a project.
+			const occurrence = JSON.stringify([signal.key, e.at]);
+			const prior = starts.get(occurrence);
+			if (!prior) starts.set(occurrence, { day, kind: signal.kind, project: source.project });
+			else if (prior.project !== source.project) prior.project = undefined;
 		}
+	}
+	for (const { day, kind, project } of starts.values()) {
+		const counts = row(day, project);
+		counts[kind] = (counts[kind] ?? 0) + 1;
 	}
 	for (const [session, s] of main) {
 		if (!s.work) continue;
@@ -65,7 +71,7 @@ export function collectWaits(summaries: SessionSummary[], ledger: Map<string, Le
 }
 
 export function summarizeWaits(days: WaitDay[] | undefined, filter: Filter): Record<Kind, number | null> {
-	const out: Record<Kind, number | null> = { human: null, device: null, idle: null };
+	const out: Record<Kind, number | null> = { tower: null, device: null, idle: null };
 	for (const { day, project, counts } of days ?? []) {
 		if ((filter.project && project !== filter.project) || (filter.since && day < filter.since) || (filter.until && day > filter.until)) continue;
 		for (const kind of KINDS) {

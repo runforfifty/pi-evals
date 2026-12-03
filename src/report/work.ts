@@ -14,7 +14,7 @@ export function span(minutes: number, L: Words) {
 
 function stallText(stalls: Record<string, number>, L: Words) {
 	const labels: Record<string, string> = {
-		human: L("human signal", "人員訊號"), peer: L("peer signal", "其他工作階段訊號"), child: L("subagent signal", "子代理訊號"),
+		human: L("prompt or tower signal", "提示或塔台訊號"), peer: L("peer signal", "其他工作階段訊號"), child: L("subagent signal", "子代理訊號"),
 		timer: L("timer", "排程"), ci: L("background job", "背景工作"), device: L("device signal", "裝置訊號"),
 	};
 	const parts = Object.entries(stalls)
@@ -52,14 +52,14 @@ export function workSection(m: ReportModel, lang: Lang, cards: { attribution: st
 			.join("")
 		: `<p class="muted">${L("No finished items to compare.", "沒有可比較的已完成工作。")}</p>`;
 	const count = (n: number | null) => n === null ? L("unmeasured", "未測量") : num(n);
-	const { human, device, idle } = w.waits;
-	const waits = `<h3>${L("Observed wait starts", "記錄到的等待起點")}</h3><p>${L(`human ${count(human)} · device ${count(device)}`, `人員 ${count(human)} · 裝置 ${count(device)}`)}</p><p>${L(`Anonymous idle gaps: ${count(idle)}`, `原因不明的閒置區間：${count(idle)}`)}</p><p class="muted">${L(
-		"Counts use UTC start dates and source-session projects. Wait starts come from matched Straw Boss ledger events only, not live status. Anonymous idle counts completed gaps of at least 2 minutes in tracked main sessions without a recorded question or wait event; it does not count blockers.",
-		"依開始時間的 UTC 日期和原始工作階段的專案計算。等待起點只採用能對上工作階段的 Straw Boss 事件，不代表即時狀態。原因不明的閒置只計入有追蹤資料的主代理工作階段中，已結束且至少兩分鐘、沒有觀察到提問或等待事件的區間；這些區間不代表工作受阻。",
+	const { tower, device, idle } = w.waits;
+	const waits = `<h3>${L("Observed wait starts", "記錄到的等待起點")}</h3><p>${L(`tower ${count(tower)} · device ${count(device)}`, `塔台 ${count(tower)} · 裝置 ${count(device)}`)}</p><p>${L(`Anonymous idle gaps: ${count(idle)}`, `原因不明的閒置區間：${count(idle)}`)}</p><p class="muted">${L(
+		"Waits are counted by UTC start date and the recorded session’s project, which may not be the raiser’s. Conflicting projects count only without a project filter. The Straw Boss ledger cannot tell who a tower wait was for; these are observations, not live status. Anonymous idle counts completed gaps of at least 2 minutes in tracked main sessions without a recorded question or wait event; it does not count blockers.",
+		"等待按開始時間的 UTC 日期和事件所記錄的工作階段專案計算，不一定是提出者的專案。如果專案記錄不一致，只在未篩選專案時列入。Straw Boss 事件無法判定塔台等待的對象，計數也不代表即時狀態。原因不明的閒置只計入有追蹤資料的主代理工作階段中，已結束且至少兩分鐘、沒有觀察到提問或等待事件的區間；這些區間不代表工作受阻。",
 	)}</p>`;
 	const openStates: Partial<Record<WorkModel["open"][number]["kind"], string>> = {
 		idle: L("idle (reason unknown)", "閒置（原因不明）"), working: L("no recorded stop", "沒有停止的紀錄"),
-		human: L("human wait signal", "人員等待訊號"), device: L("device wait signal", "裝置等待訊號"), child: L("subagent or review signal", "子代理或審查訊號"),
+		tower: L("tower wait signal", "塔台等待訊號"), device: L("device wait signal", "裝置等待訊號"), child: L("subagent or review signal", "子代理或審查訊號"),
 	};
 	const open = w.open.length
 		? `<div class="scroll"><table class="items"><thead><tr><th scope="col">${L("Item", "工作")}</th><th scope="col">${L("Last observed state", "最後記錄到的狀態")}</th><th scope="col">${L("Wait reference", "等待對象或編號")}</th><th scope="col">${L("Elapsed at extract", "擷取時已過多久")}</th></tr></thead><tbody>${

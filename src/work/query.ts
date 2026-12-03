@@ -15,8 +15,8 @@ function summary(c: Comparison) {
 export function itemsView(w: WorkModel | null): string[] {
 	if (!w) return ["no work items yet: the user can run /evals extract"];
 	const kinds = Object.entries(w.closeKinds).filter(([, n]) => n).map(([k, n]) => `${k} ${n}`).join(", ");
-	const stalls = Object.entries(w.stallMs).filter(([, v]) => v).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${mins(v / 60_000)}`).join(", ");
-	const { human, device, idle } = w.waits;
+	const stalls = Object.entries(w.stallMs).filter(([, v]) => v).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k === "human" ? "prompt/tower" : k} ${mins(v / 60_000)}`).join(", ");
+	const { tower, device, idle } = w.waits;
 	const out = [
 		"item = one todo task, in_progress to completed/deleted (main sessions)",
 		`finished ${w.completed} (handed to subagents ${w.delegated}), in progress ${w.inProgress}, not started ${w.pending}, deleted ${w.deleted}, handoffs ${w.handoffs}, orphaned moves ${w.orphanedMoves}`,
@@ -24,7 +24,7 @@ export function itemsView(w: WorkModel | null): string[] {
 		`median item ${usd(w.cost.median)}, ${w.cost.medianMinutes ?? "n/a"} min in progress`,
 		`closed by: ${kinds || "none"}`,
 		`stall time in finished items, by wake or wait signal (overlapping items can share time): ${stalls || "none"}`,
-		`observed wait starts (UTC start day, source project): human ${human ?? "unmeasured"}, device ${device ?? "unmeasured"}; joined Straw Boss events only, not live status`,
+		`observed wait starts (UTC start day, recorded session’s project): tower ${tower ?? "unmeasured"}, device ${device ?? "unmeasured"}; ledger only, not live. Ambiguous projects count only without a project filter.`,
 		`anonymous idle gaps: ${idle ?? "unmeasured"} (tracked main sessions; closed gaps ≥2m without a recorded question or wait event, not blockers)`,
 		"Median costs for similar work (differences, not causes):",
 	];
